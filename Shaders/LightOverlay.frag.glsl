@@ -10,9 +10,12 @@ layout(set = 2, binding = 0) uniform MaterialUniforms {
     vec4 _RimLightLighting; // global: x = takeoverEnabled, y = skyEnabled, z = skyIntensity, w = nightDarkness
     vec4 _RimLightEnv;      // global: x = indoorAmbient, y = curSkyGlow, z = unused, w = unused
     vec4 _RimLightPoint;    // global: x = lightCount, y = pointIntensity, z = radiusScale, w = shadowSoftness (<0 = off)
+    vec4 _RimLightSun;      // global: xy = castVec (world XZ), z = sunShadowsEnabled, w = effectiveShadowStrength
+    vec4 _RimLightSunStyle; // global: x = shadowContrast, y = shadowSoftness, z = dawnDuskTint, w = celestialSunGlow
 } u;
 
-// R = skyOpen (or exterior wall top), G = blockLight (wall/closed door), B = wall-aware soft sky spill, A = thickRoof
+// R = skyOpen (or exterior wall top), G = blockLight (wall/closed door),
+// B = wall-aware soft sky spill, A = sunShadowHeight (0..1: roof = 1.0, walls/barricades = staticSunShadowHeight)
 layout(set = 2, binding = 1) uniform sampler2D _RimLightWorldGrid;
 
 // 2 x MaxLights RGBA32F:
@@ -27,16 +30,11 @@ vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     return texelFetch(_RimLightWorldGrid, cell, 0);
 }
 
-float sampleSkyVisibility(vec2 worldXZ, ivec2 mapSize) {
+// Returns x = wall-aware interpolated sky visibility, yz = wall-aware gradient pointing toward open sky
+vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
     ivec2 selfCell = ivec2(floor(worldXZ));
     vec4 selfData = fetchCell(selfCell, mapSize);
 
-    // Solid light-blocking walls use crisp per-cell exterior/interior sky state
-    if (selfData.g > 0.5) {
-        return selfData.r;
-    }
-
-    // Wall-aware 2x2 bilinear interpolation of soft sky spill (never bleeds through solid walls)
     vec2 p = worldXZ - 0.5;
     ivec2 c0 = ivec2(floor(p));
     vec2 f = fract(p);
@@ -46,17 +44,204 @@ float sampleSkyVisibility(vec2 worldXZ, ivec2 mapSize) {
     vec4 d01 = fetchCell(c0 + ivec2(0, 1), mapSize);
     vec4 d11 = fetchCell(c0 + ivec2(1, 1), mapSize);
 
-    float w00 = (1.0 - f.x) * (1.0 - f.y) * (1.0 - step(0.5, d00.g));
-    float w10 = f.x * (1.0 - f.y) * (1.0 - step(0.5, d10.g));
-    float w01 = (1.0 - f.x) * f.y * (1.0 - step(0.5, d01.g));
-    float w11 = f.x * f.y * (1.0 - step(0.5, d11.g));
+    // For solid walls/rocks, smoothly blend across adjacent wall/rock & open-sky cells (ignoring dark indoor air)
+    // so cliff edges and wall corners transition softly without 1x1 square cuts.
+    if (selfData.g > 0.5) {
+        float w00 = (1.0 - f.x) * (1.0 - f.y) * max(step(0.5, d00.g), step(0.5, d00.r));
+        float w10 = f.x * (1.0 - f.y) * max(step(0.5, d10.g), step(0.5, d10.r));
+        float w01 = (1.0 - f.x) * f.y * max(step(0.5, d01.g), step(0.5, d01.r));
+        float w11 = f.x * f.y * max(step(0.5, d11.g), step(0.5, d11.r));
 
-    float totalW = w00 + w10 + w01 + w11;
-    if (totalW <= 0.0001) {
-        return selfData.b;
+        float totalW = w00 + w10 + w01 + w11;
+        float wallVis = totalW <= 0.0001
+            ? selfData.r
+            : (d00.r * w00 + d10.r * w10 + d01.r * w01 + d11.r * w11) / totalW;
+        return vec3(wallVis, 0.0, 0.0);
     }
 
-    return (d00.b * w00 + d10.b * w10 + d01.b * w01 + d11.b * w11) / totalW;
+    // Wall-aware 2x2 bilinear interpolation of soft sky spill (never bleeds through solid walls)
+    float m00 = 1.0 - step(0.5, d00.g);
+    float m10 = 1.0 - step(0.5, d10.g);
+    float m01 = 1.0 - step(0.5, d01.g);
+    float m11 = 1.0 - step(0.5, d11.g);
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y) * m00;
+    float w10 = f.x * (1.0 - f.y) * m10;
+    float w01 = (1.0 - f.x) * f.y * m01;
+    float w11 = f.x * f.y * m11;
+
+    float totalW = w00 + w10 + w01 + w11;
+    float skyVis = totalW <= 0.0001
+        ? selfData.b
+        : (d00.b * w00 + d10.b * w10 + d01.b * w01 + d11.b * w11) / totalW;
+
+    // Wall-aware gradient along valid non-wall edges (points cleanly toward doorways/openings)
+    float wx0 = m00 * m10 * (1.0 - f.y);
+    float wx1 = m01 * m11 * f.y;
+    float gx = (wx0 + wx1) > 0.001
+        ? ((d10.b - d00.b) * wx0 + (d11.b - d01.b) * wx1) / (wx0 + wx1)
+        : 0.0;
+
+    float wy0 = m00 * m01 * (1.0 - f.x);
+    float wy1 = m10 * m11 * f.x;
+    float gy = (wy0 + wy1) > 0.001
+        ? ((d01.b - d00.b) * wy0 + (d11.b - d10.b) * wy1) / (wy0 + wy1)
+        : 0.0;
+
+    return vec3(skyVis, gx, gy);
+}
+
+// 2D DDA height-field march from worldXZ towards the sun/moon along -castVec.
+// Returns 1.0 if sunlit, 0.0 if occluded by a wall/roof/building taller than the rising ray.
+float traceSunShadowRay(vec2 worldXZ, vec2 castVec, float selfHeight, ivec2 mapSize) {
+    if (selfHeight >= 0.99) {
+        return 1.0;
+    }
+
+    vec2 dir = -castVec;
+    if (dot(dir, dir) < 1e-5) {
+        return 1.0;
+    }
+
+    ivec2 cell = ivec2(floor(worldXZ));
+    ivec2 stepDir = ivec2(dir.x >= 0.0 ? 1 : -1, dir.y >= 0.0 ? 1 : -1);
+
+    vec2 tDelta = vec2(
+        abs(dir.x) > 1e-5 ? abs(1.0 / dir.x) : 1e30,
+        abs(dir.y) > 1e-5 ? abs(1.0 / dir.y) : 1e30
+    );
+
+    vec2 nextBoundary = vec2(
+        stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+        stepDir.y > 0 ? float(cell.y + 1) : float(cell.y)
+    );
+
+    vec2 tMax = vec2(
+        abs(dir.x) > 1e-5 ? (nextBoundary.x - worldXZ.x) / dir.x : 1e30,
+        abs(dir.y) > 1e-5 ? (nextBoundary.y - worldXZ.y) / dir.y : 1e30
+    );
+
+    // Ray reaches height 1.0 at t = 1.0 - selfHeight
+    float maxT = 1.0 - selfHeight;
+    for (int i = 0; i < 48; i++) {
+        float tEnter = min(tMax.x, tMax.y);
+        if (tEnter >= maxT) {
+            return 1.0;
+        }
+
+        if (tMax.x < tMax.y) {
+            tMax.x += tDelta.x;
+            cell.x += stepDir.x;
+        } else {
+            tMax.y += tDelta.y;
+            cell.y += stepDir.y;
+        }
+
+        float rayHeight = selfHeight + tEnter;
+        float casterHeight = fetchCell(cell, mapSize).a;
+        if (casterHeight > rayHeight) {
+            return 0.0;
+        }
+    }
+
+    return 1.0;
+}
+
+float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 castVec, float softness) {
+    if (selfHeight >= 0.99) {
+        return 1.0;
+    }
+
+    if (softness <= 0.001) {
+        return traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
+    }
+
+    // Angular penumbra sampling: crisp at wall base, naturally softening with shadow distance
+    float maxAngle = softness * 0.075;
+    const float offsets[5] = float[5](-1.0, -0.5, 0.0, 0.5, 1.0);
+    const float weights[5] = float[5](0.15, 0.22, 0.26, 0.22, 0.15);
+
+    float vis = 0.0;
+    for (int s = 0; s < 5; s++) {
+        float a = offsets[s] * maxAngle;
+        float c = cos(a);
+        float sn = sin(a);
+        vec2 rotCast = vec2(castVec.x * c - castVec.y * sn, castVec.x * sn + castVec.y * c);
+        vis += traceSunShadowRay(worldXZ, rotCast, selfHeight, mapSize) * weights[s];
+    }
+
+    return vis;
+}
+
+vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
+    vec3 skyField = sampleSkyField(worldXZ, mapSize);
+    float skyVis = skyField.x;
+
+    float curSkyGlow = clamp(u._RimLightEnv.y, 0.0, 1.0);
+    float nightFactor = 1.0 - curSkyGlow;
+    float nightScale = mix(1.0, mix(1.0, 0.05, u._RimLightLighting.w), nightFactor);
+
+    vec3 skyColor = u._Color.rgb * u._RimLightLighting.z * nightScale;
+    // Matches vanilla SectionLayer_LightingOverlay.RoofedAreaMinSkyCover = 100 (1 - 100/255 = 155/255) at IndoorAmbient = 1.0
+    vec3 indoorBase = skyColor * ((155.0 / 255.0) * u._RimLightEnv.x);
+    float spill = clamp((skyVis - 0.08) / 0.92, 0.0, 1.0);
+    vec4 selfData = fetchCell(ivec2(floor(worldXZ)), mapSize);
+
+    // Without directional sun shadows, smoothly blend indoor ambient to full outdoor sky
+    if (u._RimLightSun.z < 0.5 || u._RimLightSun.w <= 0.001) {
+        return mix(indoorBase, skyColor, selfData.g > 0.5 ? skyVis : spill);
+    }
+
+    float effectiveStrength = clamp(u._RimLightSun.w, 0.0, 1.0);
+    float shadowContrast = u._RimLightSunStyle.x;
+    float shadowSoftness = u._RimLightSunStyle.y;
+    float tintAmount = u._RimLightSunStyle.z;
+    float celestialGlow = clamp(u._RimLightSunStyle.w, 0.0, 1.0);
+
+    // Smooth day/moon transition and strength-scaled tinting avoid dawn/dusk and weather flashes
+    float dayBlend = smoothstep(0.55, 0.65, celestialGlow);
+    float lowSun = smoothstep(2.5, 7.0, length(u._RimLightSun.xy));
+    vec3 daySunlit = mix(vec3(1.03, 1.01, 0.96), vec3(1.13, 0.98, 0.80), lowSun);
+    vec3 dayShadow = mix(vec3(0.92, 0.96, 1.07), vec3(0.86, 0.92, 1.10), lowSun);
+    vec3 moonSunlit = vec3(0.96, 0.99, 1.05);
+    vec3 moonShadow = vec3(0.88, 0.93, 1.08);
+
+    float tintWeight = tintAmount * effectiveStrength;
+    vec3 sunlitTint = mix(vec3(1.0), mix(moonSunlit, daySunlit, dayBlend), tintWeight);
+    vec3 shadowTint = mix(vec3(1.0), mix(moonShadow, dayShadow, dayBlend), tintWeight);
+    float directShare = clamp(
+        effectiveStrength * shadowContrast * mix(0.48, 0.72, dayBlend),
+        0.0,
+        mix(0.55, 0.78, dayBlend));
+
+    vec3 shadowColor = skyColor * ((1.0 - directShare) * shadowTint);
+    vec3 sunlitColor = skyColor * sunlitTint;
+
+    // Solid walls and mountain cliffs: smoothly blend deep interior rock to sunlit exterior wall tops
+    // without per-cell shadow jumps across adjacent rock/wall/door boundaries
+    if (selfData.g > 0.5) {
+        return mix(indoorBase, sunlitColor, skyVis);
+    }
+
+    // Unroofed outdoor ground: keep full sun/shadow contrast untouched by indoor ambient
+    if (selfData.r > 0.5) {
+        float sunVis = computeSunVisibility(worldXZ, selfData.a, mapSize, u._RimLightSun.xy, shadowSoftness);
+        return mix(shadowColor, sunlitColor, sunVis);
+    }
+
+    // Roofed indoor floors: bounce light through open doorways (stronger when the doorway faces the sun)
+    float sunFacing = 0.5;
+    if (dot(u._RimLightSun.xy, u._RimLightSun.xy) > 1e-5) {
+        float gradLen = length(skyField.yz);
+        if (gradLen > 1e-4) {
+            vec2 toSun = normalize(-u._RimLightSun.xy);
+            float facing = clamp(dot(skyField.yz / gradLen, toSun) * 0.5 + 0.5, 0.0, 1.0);
+            sunFacing = mix(0.5, facing, smoothstep(0.0, 0.04, gradLen));
+        }
+    }
+
+    vec3 entranceLight = max(mix(shadowColor, sunlitColor, sunFacing * 0.90), indoorBase);
+    return mix(indoorBase, entranceLight, spill);
 }
 
 // Exact 2D grid DDA raycast from origin to target.
@@ -210,8 +395,8 @@ vec3 computePointLights(vec2 worldXZ, ivec2 mapSize) {
 
         float dist = sqrt(distSq);
         float t = dist / radius;
-        float phys = 1.0 / (1.0 + distSq * 0.14);
-        float atten = mix(1.0 - t, phys, 0.45) * (1.0 - smoothstep(0.75, 1.0, t));
+        float phys = 1.0 / (1.0 + distSq * 0.08);
+        float atten = mix(1.0 - t, phys, 0.35) * (1.0 - smoothstep(0.70, 1.0, t));
         if (atten <= 0.0005) {
             continue;
         }
@@ -250,26 +435,20 @@ void main() {
 
     ivec2 mapSize = textureSize(_RimLightWorldGrid, 0);
 
-    // Start from complete darkness (Step 1)
-    vec3 totalLight = vec3(0.0);
+    // Start from complete darkness (Step 1) — accumulate radiance in linear space so point lights
+    // illuminate dark rooms warmly without overpowering bright outdoor sunlight.
+    vec3 totalLinear = vec3(0.0);
 
-    // Add Sky Light + Roof Occlusion (Step 2)
+    // Add Sky Light + Roof Occlusion + Directional Sun/Moon Shadows (Step 2 + Step 5)
     if (u._RimLightLighting.y > 0.5) {
-        float skyVis = sampleSkyVisibility(vWorldPos.xz, mapSize);
-
-        float curSkyGlow = clamp(u._RimLightEnv.y, 0.0, 1.0);
-        float nightFactor = 1.0 - curSkyGlow;
-        float nightScale = mix(1.0, mix(1.0, 0.05, u._RimLightLighting.w), nightFactor);
-
-        vec3 skyColor = u._Color.rgb * u._RimLightLighting.z * nightScale;
-        float indoorAmbient = u._RimLightEnv.x;
-
-        totalLight += max(skyColor * skyVis, vec3(indoorAmbient));
+        vec3 skySrgb = max(computeSkyLighting(vWorldPos.xz, mapSize), vec3(0.0));
+        totalLinear += pow(skySrgb, vec3(2.2));
     }
 
     // Add Map Point Lights + Real-Time 2D Wall & Door Shadows (Step 3 + Step 4)
-    totalLight += computePointLights(vWorldPos.xz, mapSize);
+    totalLinear += computePointLights(vWorldPos.xz, mapSize);
 
-    // LightOverlay blend is 2 * dst * src, so 0.5 = 1.0x albedo and 1.0 = 2.0x overbright
+    // Convert linear radiance back to sRGB multiplier for LightOverlay (blend is 2 * dst * src)
+    vec3 totalLight = pow(max(totalLinear, vec3(0.0)), vec3(1.0 / 2.2));
     outColor = vec4(clamp(totalLight * 0.5, 0.0, 1.0), 1.0);
 }

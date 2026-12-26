@@ -9,7 +9,12 @@ public sealed class RimLightSettings : ModSettings {
     private const bool DefaultSkyLightEnabled = true;
     private const float DefaultSkyLightIntensity = 1.00f;
     private const float DefaultNightDarkness = 0.50f;
-    private const float DefaultIndoorAmbient = 0.00f;
+    private const float DefaultIndoorAmbient = 0.35f;
+
+    private const bool DefaultSunShadowsEnabled = true;
+    private const float DefaultSunShadowStrength = 0.70f;
+    private const float DefaultSunShadowSoftness = 0.55f;
+    private const float DefaultDawnDuskTint = 0.80f;
 
     private const bool DefaultPointLightsEnabled = true;
     private const float DefaultPointLightIntensity = 1.25f;
@@ -34,6 +39,11 @@ public sealed class RimLightSettings : ModSettings {
     public float SkyLightIntensity = DefaultSkyLightIntensity;
     public float NightDarkness = DefaultNightDarkness;
     public float IndoorAmbient = DefaultIndoorAmbient;
+
+    public bool SunShadowsEnabled = DefaultSunShadowsEnabled;
+    public float SunShadowStrength = DefaultSunShadowStrength;
+    public float SunShadowSoftness = DefaultSunShadowSoftness;
+    public float DawnDuskTint = DefaultDawnDuskTint;
 
     public bool PointLightsEnabled = DefaultPointLightsEnabled;
     public float PointLightIntensity = DefaultPointLightIntensity;
@@ -60,6 +70,11 @@ public sealed class RimLightSettings : ModSettings {
         NightDarkness = DefaultNightDarkness;
         IndoorAmbient = DefaultIndoorAmbient;
 
+        SunShadowsEnabled = DefaultSunShadowsEnabled;
+        SunShadowStrength = DefaultSunShadowStrength;
+        SunShadowSoftness = DefaultSunShadowSoftness;
+        DawnDuskTint = DefaultDawnDuskTint;
+
         PointLightsEnabled = DefaultPointLightsEnabled;
         PointLightIntensity = DefaultPointLightIntensity;
         PointLightRadiusScale = DefaultPointLightRadiusScale;
@@ -84,8 +99,12 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref SkyLightEnabled, nameof(SkyLightEnabled), DefaultSkyLightEnabled);
         Scribe_Values.Look(ref SkyLightIntensity, nameof(SkyLightIntensity), DefaultSkyLightIntensity);
         Scribe_Values.Look(ref NightDarkness, nameof(NightDarkness), DefaultNightDarkness);
-        // ReSharper disable once RedundantArgumentDefaultValue
         Scribe_Values.Look(ref IndoorAmbient, nameof(IndoorAmbient), DefaultIndoorAmbient);
+
+        Scribe_Values.Look(ref SunShadowsEnabled, nameof(SunShadowsEnabled), DefaultSunShadowsEnabled);
+        Scribe_Values.Look(ref SunShadowStrength, nameof(SunShadowStrength), DefaultSunShadowStrength);
+        Scribe_Values.Look(ref SunShadowSoftness, nameof(SunShadowSoftness), DefaultSunShadowSoftness);
+        Scribe_Values.Look(ref DawnDuskTint, nameof(DawnDuskTint), DefaultDawnDuskTint);
 
         Scribe_Values.Look(ref PointLightsEnabled, nameof(PointLightsEnabled), DefaultPointLightsEnabled);
         Scribe_Values.Look(ref PointLightIntensity, nameof(PointLightIntensity), DefaultPointLightIntensity);

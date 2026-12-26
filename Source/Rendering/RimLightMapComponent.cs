@@ -19,6 +19,9 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private static readonly int LightingPropId = ShaderPropertyId.GetOrCreate("_RimLightLighting");
     private static readonly int EnvPropId = ShaderPropertyId.GetOrCreate("_RimLightEnv");
     private static readonly int PointPropId = ShaderPropertyId.GetOrCreate("_RimLightPoint");
+    private static readonly int SunPropId = ShaderPropertyId.GetOrCreate("_RimLightSun");
+    private static readonly int SunStylePropId = ShaderPropertyId.GetOrCreate("_RimLightSunStyle");
+    private static readonly int CastVectPropId = ShaderPropertyId.GetOrCreate("_CastVect");
 
     private static readonly AccessTools.FieldRef<GlowGrid, NativeList<GlowLight>> GlowLightsRef =
         AccessTools.FieldRefAccess<GlowGrid, NativeList<GlowLight>>("lights");
@@ -76,36 +79,45 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _skyLight[i] = roof == null ? 1f : 0f;
         }
 
-        // Light up exterior wall tops facing at least one unroofed cardinal neighbor
+        // Light up exterior wall/rock tops facing any unroofed neighbor (including diagonal cliff corners & thick mountain edges)
         for (var z = 0; z < height; z++) {
             var row = z * width;
             for (var x = 0; x < width; x++) {
                 var idx = row + x;
-                var roof = roofGrid.RoofAt(idx);
-                if (roof == null || roof.isThickRoof) {
+                if (_skyOpen[idx] || !_blockLight[idx]) {
                     continue;
                 }
 
                 var edifice = edifices[idx];
-                if (edifice == null || !edifice.def.holdsRoof ||
-                    edifice.def.altitudeLayer == AltitudeLayer.DoorMoveable) {
+                if (edifice == null || edifice.def.altitudeLayer == AltitudeLayer.DoorMoveable) {
                     continue;
                 }
 
-                var touchesOpenSky =
-                    (x > 0 && _skyOpen[idx - 1]) ||
-                    (x + 1 < width && _skyOpen[idx + 1]) ||
-                    (z > 0 && _skyOpen[idx - width]) ||
-                    (z + 1 < height && _skyOpen[idx + width]);
+                var touchesOpenSky = false;
+                var zMin = Math.Max(0, z - 1);
+                var zMax = Math.Min(height - 1, z + 1);
+                var xMin = Math.Max(0, x - 1);
+                var xMax = Math.Min(width - 1, x + 1);
+
+                for (var nz = zMin; nz <= zMax && !touchesOpenSky; nz++) {
+                    var nRow = nz * width;
+                    for (var nx = xMin; nx <= xMax; nx++) {
+                        if (_skyOpen[nRow + nx]) {
+                            touchesOpenSky = true;
+                            break;
+                        }
+                    }
+                }
 
                 _wallSkyLit[idx] = touchesOpenSky;
             }
         }
 
-        // Wall-aware sky light spill through doorways and roof overhangs (3 diffusion passes)
-        const int spillPasses = 3;
-        const float spillDecay = 0.72f;
-        for (var pass = 0; pass < spillPasses; pass++) {
+        // Wall-aware sky light bounce through doorways and roof overhangs (max-propagate + gentle wall-aware smooth)
+        const int bounceSteps = 10;
+        const float cardinalDecay = 0.80f;
+        const float diagonalDecay = 0.70f;
+        for (var pass = 0; pass < bounceSteps; pass++) {
             for (var z = 0; z < height; z++) {
                 var row = z * width;
                 for (var x = 0; x < width; x++) {
@@ -120,42 +132,135 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                         continue;
                     }
 
-                    var sum = 0f;
-                    var count = 0;
+                    var best = _skyLight[idx];
+                    var openLeft = x > 0 && !_blockLight[idx - 1];
+                    var openRight = x + 1 < width && !_blockLight[idx + 1];
+                    var openDown = z > 0 && !_blockLight[idx - width];
+                    var openUp = z + 1 < height && !_blockLight[idx + width];
 
-                    if (x > 0 && !_blockLight[idx - 1]) {
-                        sum += _skyLight[idx - 1];
-                        count++;
+                    if (openLeft) {
+                        best = MathF.Max(best, _skyLight[idx - 1] * cardinalDecay);
                     }
 
-                    if (x + 1 < width && !_blockLight[idx + 1]) {
-                        sum += _skyLight[idx + 1];
-                        count++;
+                    if (openRight) {
+                        best = MathF.Max(best, _skyLight[idx + 1] * cardinalDecay);
                     }
 
-                    if (z > 0 && !_blockLight[idx - width]) {
-                        sum += _skyLight[idx - width];
-                        count++;
+                    if (openDown) {
+                        best = MathF.Max(best, _skyLight[idx - width] * cardinalDecay);
                     }
 
-                    if (z + 1 < height && !_blockLight[idx + width]) {
-                        sum += _skyLight[idx + width];
-                        count++;
+                    if (openUp) {
+                        best = MathF.Max(best, _skyLight[idx + width] * cardinalDecay);
                     }
 
-                    _skyLightScratch[idx] = count > 0 ? sum / count * spillDecay : 0f;
+                    // Diagonal bounce only through non-blocked corner pairs (prevents leaking diagonally past wall corners)
+                    if (openLeft && openDown && !_blockLight[idx - width - 1]) {
+                        best = MathF.Max(best, _skyLight[idx - width - 1] * diagonalDecay);
+                    }
+
+                    if (openRight && openDown && !_blockLight[idx - width + 1]) {
+                        best = MathF.Max(best, _skyLight[idx - width + 1] * diagonalDecay);
+                    }
+
+                    if (openLeft && openUp && !_blockLight[idx + width - 1]) {
+                        best = MathF.Max(best, _skyLight[idx + width - 1] * diagonalDecay);
+                    }
+
+                    if (openRight && openUp && !_blockLight[idx + width + 1]) {
+                        best = MathF.Max(best, _skyLight[idx + width + 1] * diagonalDecay);
+                    }
+
+                    _skyLightScratch[idx] = best;
                 }
             }
 
             (_skyLight, _skyLightScratch) = (_skyLightScratch, _skyLight);
         }
 
+        // One wall-aware smoothing pass rounds out octagonal contours into a natural radial light cone
+        for (var z = 0; z < height; z++) {
+            var row = z * width;
+            for (var x = 0; x < width; x++) {
+                var idx = row + x;
+                if (_skyOpen[idx]) {
+                    _skyLightScratch[idx] = 1f;
+                    continue;
+                }
+
+                if (_blockLight[idx]) {
+                    _skyLightScratch[idx] = 0f;
+                    continue;
+                }
+
+                var sum = 0f;
+                var weight = 0f;
+                var openLeft = x > 0 && !_blockLight[idx - 1];
+                var openRight = x + 1 < width && !_blockLight[idx + 1];
+                var openDown = z > 0 && !_blockLight[idx - width];
+                var openUp = z + 1 < height && !_blockLight[idx + width];
+
+                if (openLeft) {
+                    sum += _skyLight[idx - 1];
+                    weight += 1f;
+                }
+
+                if (openRight) {
+                    sum += _skyLight[idx + 1];
+                    weight += 1f;
+                }
+
+                if (openDown) {
+                    sum += _skyLight[idx - width];
+                    weight += 1f;
+                }
+
+                if (openUp) {
+                    sum += _skyLight[idx + width];
+                    weight += 1f;
+                }
+
+                if (openLeft && openDown && !_blockLight[idx - width - 1]) {
+                    sum += _skyLight[idx - width - 1] * 0.5f;
+                    weight += 0.5f;
+                }
+
+                if (openRight && openDown && !_blockLight[idx - width + 1]) {
+                    sum += _skyLight[idx - width + 1] * 0.5f;
+                    weight += 0.5f;
+                }
+
+                if (openLeft && openUp && !_blockLight[idx + width - 1]) {
+                    sum += _skyLight[idx + width - 1] * 0.5f;
+                    weight += 0.5f;
+                }
+
+                if (openRight && openUp && !_blockLight[idx + width + 1]) {
+                    sum += _skyLight[idx + width + 1] * 0.5f;
+                    weight += 0.5f;
+                }
+
+                _skyLightScratch[idx] = weight > 0f
+                    ? _skyLight[idx] * 0.5f + sum / weight * 0.5f
+                    : _skyLight[idx];
+            }
+        }
+
+        (_skyLight, _skyLightScratch) = (_skyLightScratch, _skyLight);
+
         for (var i = 0; i < cellCount; i++) {
             var roof = roofGrid.RoofAt(i);
+            var edifice = edifices[i];
+            var sunHeight = roof != null
+                ? 1f
+                : edifice is Building_Door { Open: true }
+                    ? 0f
+                    : edifice?.def.staticSunShadowHeight ?? 0f;
+
             var r = (byte)(_skyOpen[i] || _wallSkyLit[i] ? 255 : 0);
             var g = (byte)(_blockLight[i] ? 255 : 0);
             var b = (byte)Math.Clamp((int)MathF.Round(_skyLight[i] * 255f), 0, 255);
-            var a = (byte)(roof is { isThickRoof: true } ? 255 : 0);
+            var a = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
             _pixels[i] = new Color32(r, g, b, a);
         }
 
@@ -194,6 +299,40 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             s.PointLightIntensity,
             s.PointLightRadiusScale,
             s.PointLightShadowsEnabled ? s.PointLightShadowSoftness : -1f));
+
+        PublishSunGlobals(s, takeover);
+    }
+
+    private void PublishSunGlobals(RimLightSettings s, bool takeover) {
+        var sunActive = takeover && s.SkyLightEnabled && s.SunShadowsEnabled;
+        var suppressVanillaSun = takeover && (!s.SkyLightEnabled || s.SunShadowsEnabled);
+        var castX = 0f;
+        var castZ = -1.5f;
+        var effectiveStrength = 0f;
+        var celestialGlow = GenCelestial.CurCelestialSunGlow(map);
+
+        if (sunActive && map.Biome?.disableShadows != true) {
+            if (GlobalShaderState.TryGetVector(CastVectPropId, out var castVect)) {
+                castX = castVect.X;
+                castZ = castVect.Z;
+                effectiveStrength = castVect.W;
+            } else {
+                var info = GenCelestial.GetLightSourceInfo(map, GenCelestial.LightType.Shadow);
+                castX = info.vector.x;
+                castZ = info.vector.y;
+                effectiveStrength = info.intensity;
+            }
+
+            var shadowColor = map.skyManager.CurSky.colors.shadow;
+            var shadowLum = shadowColor.r * 0.299f + shadowColor.g * 0.587f + shadowColor.b * 0.114f;
+            var weatherFactor = Math.Clamp((1f - shadowLum) / 0.58f, 0f, 1f);
+            effectiveStrength *= weatherFactor;
+        }
+
+        GlobalShaderState.SetVector(SunPropId,
+            new Vector4(castX, castZ, suppressVanillaSun ? 1f : 0f, effectiveStrength));
+        GlobalShaderState.SetVector(SunStylePropId,
+            new Vector4(s.SunShadowStrength, s.SunShadowSoftness, s.DawnDuskTint, celestialGlow));
     }
 
     public void Dispose() {
