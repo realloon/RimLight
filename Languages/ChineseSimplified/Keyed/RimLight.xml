@@ -17,8 +17,7 @@
   <RimLight_PointLightsEnabled>地图点光源</RimLight_PointLightsEnabled>
   <RimLight_PointLightIntensity>强度：{VALUE}</RimLight_PointLightIntensity>
   <RimLight_PointLightRadiusScale>范围倍率：{VALUE}</RimLight_PointLightRadiusScale>
-  <RimLight_PointLightShadowsEnabled>墙体与门实时 2D 阴影</RimLight_PointLightShadowsEnabled>
-  <RimLight_PointLightShadowSoftness>柔和度：{VALUE}</RimLight_PointLightShadowSoftness>
+  <RimLight_IndirectBounce>间接光反弹：{VALUE}</RimLight_IndirectBounce>
 
   <RimLight_Section_Bloom>泛光</RimLight_Section_Bloom>
   <RimLight_BloomEnabled>启用泛光</RimLight_BloomEnabled>

@@ -17,8 +17,7 @@
   <RimLight_PointLightsEnabled>Map point lights</RimLight_PointLightsEnabled>
   <RimLight_PointLightIntensity>Intensity: {VALUE}</RimLight_PointLightIntensity>
   <RimLight_PointLightRadiusScale>Radius Scale: {VALUE}</RimLight_PointLightRadiusScale>
-  <RimLight_PointLightShadowsEnabled>Real-time 2D wall &amp; door shadows</RimLight_PointLightShadowsEnabled>
-  <RimLight_PointLightShadowSoftness>Softness: {VALUE}</RimLight_PointLightShadowSoftness>
+  <RimLight_IndirectBounce>Indirect Bounce: {VALUE}</RimLight_IndirectBounce>
 
   <RimLight_Section_Bloom>Bloom</RimLight_Section_Bloom>
   <RimLight_BloomEnabled>Enable Bloom</RimLight_BloomEnabled>
