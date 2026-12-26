@@ -44,18 +44,30 @@ vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
     vec4 d01 = fetchCell(c0 + ivec2(0, 1), mapSize);
     vec4 d11 = fetchCell(c0 + ivec2(1, 1), mapSize);
 
-    // For solid walls/rocks, smoothly blend across adjacent wall/rock & open-sky cells (ignoring dark indoor air)
-    // so cliff edges and wall corners transition softly without 1x1 square cuts.
+    // For solid walls/rocks, interpolate from the cell center toward each edge/corner using the
+    // minimum of adjacent sky values (matching vanilla SectionLayer_LightingOverlay vertex rules).
+    // This seamlessly meets dark indoor floors at the exact wall edge (eliminating bright 1-2px
+    // slivers on tall furniture tucked against walls) while keeping mountain cliffs smooth.
     if (selfData.g > 0.5) {
-        float w00 = (1.0 - f.x) * (1.0 - f.y) * max(step(0.5, d00.g), step(0.5, d00.r));
-        float w10 = f.x * (1.0 - f.y) * max(step(0.5, d10.g), step(0.5, d10.r));
-        float w01 = (1.0 - f.x) * f.y * max(step(0.5, d01.g), step(0.5, d01.r));
-        float w11 = f.x * f.y * max(step(0.5, d11.g), step(0.5, d11.r));
+        vec2 u = fract(worldXZ);
+        vec2 t = abs(u - 0.5) * 2.0;
 
-        float totalW = w00 + w10 + w01 + w11;
-        float wallVis = totalW <= 0.0001
-            ? selfData.r
-            : (d00.r * w00 + d10.r * w10 + d01.r * w01 + d11.r * w11) / totalW;
+        float v00 = d00.g > 0.5 ? d00.r : d00.b;
+        float v10 = d10.g > 0.5 ? d10.r : d10.b;
+        float v01 = d01.g > 0.5 ? d01.r : d01.b;
+        float v11 = d11.g > 0.5 ? d11.r : d11.b;
+
+        bool rightHalf = u.x >= 0.5;
+        bool topHalf = u.y >= 0.5;
+        float vSelf  = rightHalf ? (topHalf ? v00 : v01) : (topHalf ? v10 : v11);
+        float vHoriz = rightHalf ? (topHalf ? v10 : v11) : (topHalf ? v00 : v01);
+        float vVert  = rightHalf ? (topHalf ? v01 : v00) : (topHalf ? v11 : v10);
+        float vDiag  = rightHalf ? (topHalf ? v11 : v10) : (topHalf ? v01 : v00);
+
+        float cHoriz  = min(vSelf, vHoriz);
+        float cVert   = min(vSelf, vVert);
+        float cCorner = min(min(cHoriz, cVert), vDiag);
+        float wallVis = mix(mix(vSelf, cHoriz, t.x), mix(cVert, cCorner, t.x), t.y);
         return vec3(wallVis, 0.0, 0.0);
     }
 
