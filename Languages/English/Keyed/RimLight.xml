@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+
+  <RimLight_Enable>Enable RimLight</RimLight_Enable>
+
+  <RimLight_Section_Lighting>Lighting</RimLight_Section_Lighting>
+  <RimLight_LightingEnabled>Take over vanilla lighting layer</RimLight_LightingEnabled>
+  <RimLight_SkyLightEnabled>Sky light &amp; roof occlusion</RimLight_SkyLightEnabled>
+  <RimLight_SkyLightIntensity>Sky Light Intensity: {VALUE}</RimLight_SkyLightIntensity>
+  <RimLight_NightDarkness>Night Darkness: {VALUE}</RimLight_NightDarkness>
+  <RimLight_IndoorAmbient>Indoor Ambient: {VALUE}</RimLight_IndoorAmbient>
+
+  <RimLight_PointLightsEnabled>Map point lights</RimLight_PointLightsEnabled>
+  <RimLight_PointLightIntensity>Point Light Intensity: {VALUE}</RimLight_PointLightIntensity>
+  <RimLight_PointLightRadiusScale>Point Light Radius Scale: {VALUE}</RimLight_PointLightRadiusScale>
+  <RimLight_PointLightShadowsEnabled>Real-time 2D wall &amp; door shadows</RimLight_PointLightShadowsEnabled>
+  <RimLight_PointLightShadowSoftness>Shadow Softness: {VALUE}</RimLight_PointLightShadowSoftness>
+
+  <RimLight_Section_Bloom>Bloom</RimLight_Section_Bloom>
+  <RimLight_BloomEnabled>Enable Bloom</RimLight_BloomEnabled>
+  <RimLight_BloomIntensity>Bloom Intensity: {VALUE}</RimLight_BloomIntensity>
+  <RimLight_BloomThreshold>Bloom Threshold (linear): {VALUE}</RimLight_BloomThreshold>
+  <RimLight_BloomRadius>Bloom Radius: {VALUE}</RimLight_BloomRadius>
+
+  <RimLight_Section_Tonemap>ACES Tonemapping &amp; Color Grading</RimLight_Section_Tonemap>
+  <RimLight_TonemapEnabled>Enable ACES Tonemapping &amp; Color Grading</RimLight_TonemapEnabled>
+  <RimLight_Exposure>Exposure: {VALUE}</RimLight_Exposure>
+  <RimLight_Warmth>Warmth: {VALUE}</RimLight_Warmth>
+  <RimLight_Vignette>Vignette: {VALUE}</RimLight_Vignette>
+
+  <RimLight_ReloadShaders>Reload Shaders</RimLight_ReloadShaders>
+  <RimLight_ResetDefaults>Reset Defaults</RimLight_ResetDefaults>
+
+</LanguageData>
