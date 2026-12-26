@@ -6,21 +6,25 @@
   <RimLight_Section_Lighting>光照系统</RimLight_Section_Lighting>
   <RimLight_LightingEnabled>接管原版光照层</RimLight_LightingEnabled>
   <RimLight_SkyLightEnabled>天光与屋顶遮挡</RimLight_SkyLightEnabled>
-  <RimLight_SkyLightIntensity>天光强度：{VALUE}</RimLight_SkyLightIntensity>
+  <RimLight_SkyLightIntensity>强度：{VALUE}</RimLight_SkyLightIntensity>
   <RimLight_NightDarkness>黑夜深邃度：{VALUE}</RimLight_NightDarkness>
   <RimLight_IndoorAmbient>室内环境底光：{VALUE}</RimLight_IndoorAmbient>
+  <RimLight_SunShadowsEnabled>太阳与月光定向阴影</RimLight_SunShadowsEnabled>
+  <RimLight_SunShadowStrength>对比度：{VALUE}</RimLight_SunShadowStrength>
+  <RimLight_SunShadowSoftness>柔和度：{VALUE}</RimLight_SunShadowSoftness>
+  <RimLight_DawnDuskTint>冷暖光色：{VALUE}</RimLight_DawnDuskTint>
 
   <RimLight_PointLightsEnabled>地图点光源</RimLight_PointLightsEnabled>
-  <RimLight_PointLightIntensity>点光源强度：{VALUE}</RimLight_PointLightIntensity>
-  <RimLight_PointLightRadiusScale>点光源范围倍率：{VALUE}</RimLight_PointLightRadiusScale>
+  <RimLight_PointLightIntensity>强度：{VALUE}</RimLight_PointLightIntensity>
+  <RimLight_PointLightRadiusScale>范围倍率：{VALUE}</RimLight_PointLightRadiusScale>
   <RimLight_PointLightShadowsEnabled>墙体与门实时 2D 阴影</RimLight_PointLightShadowsEnabled>
-  <RimLight_PointLightShadowSoftness>阴影柔和度：{VALUE}</RimLight_PointLightShadowSoftness>
+  <RimLight_PointLightShadowSoftness>柔和度：{VALUE}</RimLight_PointLightShadowSoftness>
 
   <RimLight_Section_Bloom>泛光</RimLight_Section_Bloom>
   <RimLight_BloomEnabled>启用泛光</RimLight_BloomEnabled>
-  <RimLight_BloomIntensity>泛光强度：{VALUE}</RimLight_BloomIntensity>
-  <RimLight_BloomThreshold>泛光阈值（线性）：{VALUE}</RimLight_BloomThreshold>
-  <RimLight_BloomRadius>泛光半径：{VALUE}</RimLight_BloomRadius>
+  <RimLight_BloomIntensity>强度：{VALUE}</RimLight_BloomIntensity>
+  <RimLight_BloomThreshold>阈值：{VALUE}</RimLight_BloomThreshold>
+  <RimLight_BloomRadius>半径：{VALUE}</RimLight_BloomRadius>
 
   <RimLight_Section_Tonemap>ACES 色调映射与滤镜</RimLight_Section_Tonemap>
   <RimLight_TonemapEnabled>启用 ACES 色调映射与滤镜</RimLight_TonemapEnabled>
