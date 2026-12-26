@@ -1,0 +1,108 @@
+using Verse;
+
+namespace RimLight;
+
+public sealed class RimLightSettings : ModSettings {
+    private const bool DefaultEnabled = true;
+
+    private const bool DefaultLightingEnabled = true;
+    private const bool DefaultSkyLightEnabled = true;
+    private const float DefaultSkyLightIntensity = 1.00f;
+    private const float DefaultNightDarkness = 0.50f;
+    private const float DefaultIndoorAmbient = 0.00f;
+
+    private const bool DefaultPointLightsEnabled = true;
+    private const float DefaultPointLightIntensity = 1.25f;
+    private const float DefaultPointLightRadiusScale = 1.00f;
+    private const bool DefaultPointLightShadowsEnabled = true;
+    private const float DefaultPointLightShadowSoftness = 0.60f;
+
+    private const bool DefaultBloomEnabled = true;
+    private const float DefaultBloomIntensity = 0.65f;
+    private const float DefaultBloomThreshold = 0.55f;
+    private const float DefaultBloomRadius = 1.8f;
+
+    private const bool DefaultTonemapEnabled = true;
+    private const float DefaultExposure = 1.10f;
+    private const float DefaultWarmth = 0.06f;
+    private const float DefaultVignette = 0.25f;
+
+    public bool Enabled = DefaultEnabled;
+
+    public bool LightingEnabled = DefaultLightingEnabled;
+    public bool SkyLightEnabled = DefaultSkyLightEnabled;
+    public float SkyLightIntensity = DefaultSkyLightIntensity;
+    public float NightDarkness = DefaultNightDarkness;
+    public float IndoorAmbient = DefaultIndoorAmbient;
+
+    public bool PointLightsEnabled = DefaultPointLightsEnabled;
+    public float PointLightIntensity = DefaultPointLightIntensity;
+    public float PointLightRadiusScale = DefaultPointLightRadiusScale;
+    public bool PointLightShadowsEnabled = DefaultPointLightShadowsEnabled;
+    public float PointLightShadowSoftness = DefaultPointLightShadowSoftness;
+
+    public bool BloomEnabled = DefaultBloomEnabled;
+    public float BloomIntensity = DefaultBloomIntensity;
+    public float BloomThreshold = DefaultBloomThreshold;
+    public float BloomRadius = DefaultBloomRadius;
+
+    public bool TonemapEnabled = DefaultTonemapEnabled;
+    public float Exposure = DefaultExposure;
+    public float Warmth = DefaultWarmth;
+    public float Vignette = DefaultVignette;
+
+    public void ResetDefaults() {
+        Enabled = DefaultEnabled;
+
+        LightingEnabled = DefaultLightingEnabled;
+        SkyLightEnabled = DefaultSkyLightEnabled;
+        SkyLightIntensity = DefaultSkyLightIntensity;
+        NightDarkness = DefaultNightDarkness;
+        IndoorAmbient = DefaultIndoorAmbient;
+
+        PointLightsEnabled = DefaultPointLightsEnabled;
+        PointLightIntensity = DefaultPointLightIntensity;
+        PointLightRadiusScale = DefaultPointLightRadiusScale;
+        PointLightShadowsEnabled = DefaultPointLightShadowsEnabled;
+        PointLightShadowSoftness = DefaultPointLightShadowSoftness;
+
+        BloomEnabled = DefaultBloomEnabled;
+        BloomIntensity = DefaultBloomIntensity;
+        BloomThreshold = DefaultBloomThreshold;
+        BloomRadius = DefaultBloomRadius;
+
+        TonemapEnabled = DefaultTonemapEnabled;
+        Exposure = DefaultExposure;
+        Warmth = DefaultWarmth;
+        Vignette = DefaultVignette;
+    }
+
+    public override void ExposeData() {
+        Scribe_Values.Look(ref Enabled, nameof(Enabled), DefaultEnabled);
+
+        Scribe_Values.Look(ref LightingEnabled, nameof(LightingEnabled), DefaultLightingEnabled);
+        Scribe_Values.Look(ref SkyLightEnabled, nameof(SkyLightEnabled), DefaultSkyLightEnabled);
+        Scribe_Values.Look(ref SkyLightIntensity, nameof(SkyLightIntensity), DefaultSkyLightIntensity);
+        Scribe_Values.Look(ref NightDarkness, nameof(NightDarkness), DefaultNightDarkness);
+        // ReSharper disable once RedundantArgumentDefaultValue
+        Scribe_Values.Look(ref IndoorAmbient, nameof(IndoorAmbient), DefaultIndoorAmbient);
+
+        Scribe_Values.Look(ref PointLightsEnabled, nameof(PointLightsEnabled), DefaultPointLightsEnabled);
+        Scribe_Values.Look(ref PointLightIntensity, nameof(PointLightIntensity), DefaultPointLightIntensity);
+        Scribe_Values.Look(ref PointLightRadiusScale, nameof(PointLightRadiusScale), DefaultPointLightRadiusScale);
+        Scribe_Values.Look(ref PointLightShadowsEnabled, nameof(PointLightShadowsEnabled),
+            DefaultPointLightShadowsEnabled);
+        Scribe_Values.Look(ref PointLightShadowSoftness, nameof(PointLightShadowSoftness),
+            DefaultPointLightShadowSoftness);
+
+        Scribe_Values.Look(ref BloomEnabled, nameof(BloomEnabled), DefaultBloomEnabled);
+        Scribe_Values.Look(ref BloomIntensity, nameof(BloomIntensity), DefaultBloomIntensity);
+        Scribe_Values.Look(ref BloomThreshold, nameof(BloomThreshold), DefaultBloomThreshold);
+        Scribe_Values.Look(ref BloomRadius, nameof(BloomRadius), DefaultBloomRadius);
+
+        Scribe_Values.Look(ref TonemapEnabled, nameof(TonemapEnabled), DefaultTonemapEnabled);
+        Scribe_Values.Look(ref Exposure, nameof(Exposure), DefaultExposure);
+        Scribe_Values.Look(ref Warmth, nameof(Warmth), DefaultWarmth);
+        Scribe_Values.Look(ref Vignette, nameof(Vignette), DefaultVignette);
+    }
+}

@@ -1,10 +1,9 @@
+using RimLight.Rendering;
 using Verse;
 
 namespace RimLight;
 
 [StaticConstructorOnStartup]
-public class RimLight {
-    static RimLight() {
-        Log.Message("hello, world!");
-    }
+public static class RimLightStartup {
+    static RimLightStartup() => RimLightPipeline.Initialize();
 }
