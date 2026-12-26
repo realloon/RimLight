@@ -42,6 +42,7 @@ vec4 traceInterval(
     vec2 originXZ,
     float invSpan,
     float fineStep,
+    int maxSteps,
     float sigmaDecay,
     float bounceStrength,
     ivec2 mapSize) {
@@ -57,8 +58,13 @@ vec4 traceInterval(
     float t = 0.0;
     float lastAirT = 0.0;
 
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < maxSteps; i++) {
         if (t >= segLen) {
+            break;
+        }
+        if (transmittance < 0.001) {
+            transmittance = 0.0;
+            t = segLen;
             break;
         }
 
@@ -107,6 +113,10 @@ vec4 traceInterval(
         t += stepLen;
     }
 
+    if (t < segLen && transmittance > 0.0) {
+        transmittance *= exp(-sigmaDecay * (segLen - t));
+    }
+
     return vec4(radiance, transmittance);
 }
 
@@ -144,7 +154,9 @@ void main() {
     float tMin = (c == 0) ? 0.0 : baseTiles * (pow4c - 1.0) / 3.0;
     float tMax = baseTiles * (pow4c * 4.0 - 1.0) / 3.0;
 
-    float fineStep = texelWorld * (c >= 3 ? 1.5 : 1.0);
+    // Distant cascades (c >= 3) floor fineStep at 0.25 tiles (well below both 1-tile walls and >= 0.56-tile
+    // emitter disks) and use unreachable per-cascade step bounds so corridor rays never truncate or bleed through walls.
+    float fineStep = (c >= 3) ? max(texelWorld * 1.5, 0.25) : texelWorld;
     float sigma = pc.params.x;
     float bounce = pc.prevWin.w;
 
@@ -152,7 +164,7 @@ void main() {
     if (pc.params.w > 0.5) {
         vec2 startPos = probeWorld + dir * tMin;
         vec2 endPos = probeWorld + dir * tMax;
-        outColor = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, sigma, bounce, mapSize);
+        outColor = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, 384, sigma, bounce, mapSize);
         return;
     }
 
@@ -189,7 +201,7 @@ void main() {
         vec2 parentWorld = originXZ + ((vec2(pCoord) + 0.5) / float(parentProbeSide)) * spanTiles;
         vec2 endPos = parentWorld + dir * tMax;
 
-        vec4 local = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, sigma, bounce, mapSize);
+        vec4 local = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, 128, sigma, bounce, mapSize);
 
         if (local.a > 0.001) {
             vec4 parentAvg = (

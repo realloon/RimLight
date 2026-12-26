@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Brutal.VulkanApi;
+using RimWorld.Planet;
 using Verse;
 using Waylith.Graphics;
 using Waylith.Rendering;
@@ -67,17 +68,17 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         wrapMode = TextureWrapMode.Clamp
     };
 
-    private RenderTexture? _sceneTex;
-    private RenderTexture? _rcA;
-    private RenderTexture? _rcB;
-    private RenderTexture? _giCurrent;
+    private RenderTexture[] _sceneTex = [];
+    private RenderTexture[] _rcA = [];
+    private RenderTexture[] _rcB = [];
+    private RenderTexture[] _giTargets = [];
 
     private Map? _lastMap;
     private float _prevOriginX;
     private float _prevOriginZ;
     private float _prevSpanTiles;
     private bool _hasPrevGi;
-    private bool _giWrittenOnGpu;
+    private int _lastGiFrame = -1;
     private bool _disposed;
 
     public bool IsActive {
@@ -95,11 +96,11 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             new RcCascadePass(this),
             new RcResolvePass(this)
         ];
-        EnsureTargets();
+        GlobalShaderState.SetTexture(GiTexPropId, _giWrapper);
     }
 
     public object? CaptureFrame(in FrameTiming timing) {
-        if (!IsActive) {
+        if (!IsActive || Current.ProgramState != ProgramState.Playing || !WorldRendererUtility.DrawingMap) {
             ResetState();
             return null;
         }
@@ -118,8 +119,6 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             GlobalShaderState.SetVector(GiBoundsPropId, Vector4.Zero);
             return null;
         }
-
-        EnsureTargets();
 
         var originX = comp.GiOriginX;
         var originZ = comp.GiOriginZ;
@@ -172,15 +171,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         GlobalShaderState.SetVector(GiBoundsPropId, Vector4.Zero);
         GlobalShaderState.SetTexture(GiTexPropId, Texture2D.whiteTexture);
         _giWrapper.GpuResource = null;
-
-        _sceneTex?.Dispose();
-        _rcA?.Dispose();
-        _rcB?.Dispose();
-        _giCurrent?.Dispose();
-        _sceneTex = null;
-        _rcA = null;
-        _rcB = null;
-        _giCurrent = null;
+        DisposeTargets();
 
         foreach (var pass in _passes) {
             pass.Dispose();
@@ -193,47 +184,77 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         GlobalShaderState.SetVector(GiBoundsPropId, Vector4.Zero);
     }
 
-    private void EnsureTargets() {
-        if (_giCurrent != null) {
+    private void EnsureTargets(in FrameContext ctx) {
+        var framesInFlight = Math.Max(1, ctx.RenderContext.FramesInFlight);
+        if (_giTargets.Length == framesInFlight) {
             return;
         }
 
-        _sceneTex = new RenderTexture(
-            CascadeTexSize,
-            CascadeTexSize,
-            VkFormat.R16G16B16A16SFloat,
-            filter: RenderTextureFilter.Point,
-            wrap: RenderTextureWrap.Clamp,
-            name: "RimLightRcScene");
+        DisposeTargets();
+        _sceneTex = new RenderTexture[framesInFlight];
+        _rcA = new RenderTexture[framesInFlight];
+        _rcB = new RenderTexture[framesInFlight];
+        _giTargets = new RenderTexture[framesInFlight];
 
-        _rcA = new RenderTexture(
-            CascadeTexSize,
-            CascadeTexSize,
-            VkFormat.R16G16B16A16SFloat,
-            filter: RenderTextureFilter.Point,
-            wrap: RenderTextureWrap.Clamp,
-            name: "RimLightRcA");
+        for (var f = 0; f < framesInFlight; f++) {
+            _sceneTex[f] = new RenderTexture(
+                CascadeTexSize,
+                CascadeTexSize,
+                VkFormat.R16G16B16A16SFloat,
+                filter: RenderTextureFilter.Point,
+                wrap: RenderTextureWrap.Clamp,
+                name: $"RimLightRcScene_{f}");
 
-        _rcB = new RenderTexture(
-            CascadeTexSize,
-            CascadeTexSize,
-            VkFormat.R16G16B16A16SFloat,
-            filter: RenderTextureFilter.Point,
-            wrap: RenderTextureWrap.Clamp,
-            name: "RimLightRcB");
+            _rcA[f] = new RenderTexture(
+                CascadeTexSize,
+                CascadeTexSize,
+                VkFormat.R16G16B16A16SFloat,
+                filter: RenderTextureFilter.Point,
+                wrap: RenderTextureWrap.Clamp,
+                name: $"RimLightRcA_{f}");
 
-        _giCurrent = new RenderTexture(
-            GiTexSize,
-            GiTexSize,
-            VkFormat.R16G16B16A16SFloat,
-            filter: RenderTextureFilter.Bilinear,
-            wrap: RenderTextureWrap.Clamp,
-            name: "RimLightGI");
+            _rcB[f] = new RenderTexture(
+                CascadeTexSize,
+                CascadeTexSize,
+                VkFormat.R16G16B16A16SFloat,
+                filter: RenderTextureFilter.Point,
+                wrap: RenderTextureWrap.Clamp,
+                name: $"RimLightRcB_{f}");
 
-        _giWrapper.width = _giCurrent.Width;
-        _giWrapper.height = _giCurrent.Height;
-        _giWrapper.GpuResource = _giCurrent.Color;
-        GlobalShaderState.SetTexture(GiTexPropId, _giWrapper);
+            _giTargets[f] = new RenderTexture(
+                GiTexSize,
+                GiTexSize,
+                VkFormat.R16G16B16A16SFloat,
+                filter: RenderTextureFilter.Bilinear,
+                wrap: RenderTextureWrap.Clamp,
+                name: $"RimLightGI_{f}");
+        }
+    }
+
+    private void DisposeTargets() {
+        _giWrapper.GpuResource = null;
+
+        foreach (var rt in _sceneTex) {
+            rt.Dispose();
+        }
+
+        foreach (var rt in _rcA) {
+            rt.Dispose();
+        }
+
+        foreach (var rt in _rcB) {
+            rt.Dispose();
+        }
+
+        foreach (var rt in _giTargets) {
+            rt.Dispose();
+        }
+
+        _sceneTex = [];
+        _rcA = [];
+        _rcB = [];
+        _giTargets = [];
+        _lastGiFrame = -1;
     }
 
     private sealed class RcSeedPass(RimLightRadianceFeature owner)
@@ -244,11 +265,15 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<SeedPush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
-            if (featurePayload is not RcFrameSnapshot snap || owner._sceneTex == null) {
+            if (featurePayload is not RcFrameSnapshot snap) {
                 return;
             }
 
-            var pointSampler = owner._sceneTex.Sampler;
+            owner.EnsureTargets(in ctx);
+            var frame = ctx.SubmissionFrameIndex;
+            var sceneTex = owner._sceneTex[frame];
+
+            var pointSampler = sceneTex.Sampler;
             SetInput(0, snap.WorldGrid, pointSampler);
             SetInput(1, snap.EmissiveGrid, pointSampler);
 
@@ -260,7 +285,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 MapHeight = snap.MapHeight
             };
             SetPushConstants(in push);
-            Output = owner._sceneTex;
+            Output = sceneTex;
             base.Record(in ctx, featurePayload);
         }
     }
@@ -274,32 +299,34 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             pushConstantSize: Marshal.SizeOf<CascadePush>(),
             maxPassesPerFrame: NumCascades) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
-            if (featurePayload is not RcFrameSnapshot snap ||
-                owner._sceneTex == null ||
-                owner._rcA == null ||
-                owner._rcB == null ||
-                owner._giCurrent == null) {
+            var frame = ctx.SubmissionFrameIndex;
+            if (featurePayload is not RcFrameSnapshot snap || (uint)frame >= (uint)owner._sceneTex.Length) {
                 return;
             }
 
-            EnsureInitialized(in ctx, owner._rcA.ColorFormat);
-            BeginFrame(ctx.SubmissionFrameIndex);
+            var sceneTex = owner._sceneTex[frame];
+            var rcA = owner._rcA[frame];
+            var rcB = owner._rcB[frame];
 
-            var pointSampler = owner._sceneTex.Sampler;
-            var usePrevGi = owner._giWrittenOnGpu && snap.BounceStrength > 0.001f;
-            var prevGiTex = usePrevGi ? owner._giCurrent : owner._sceneTex;
+            EnsureInitialized(in ctx, rcA.ColorFormat);
+            BeginFrame(frame);
 
-            SetInput(0, owner._sceneTex);
+            var pointSampler = sceneTex.Sampler;
+            var prevGiFrame = owner._lastGiFrame;
+            var usePrevGi = (uint)prevGiFrame < (uint)owner._giTargets.Length && snap.BounceStrength > 0.001f;
+            var prevGiTex = usePrevGi ? owner._giTargets[prevGiFrame] : sceneTex;
+
+            SetInput(0, sceneTex);
             SetInput(1, snap.DistGrid, pointSampler);
             SetInput(3, prevGiTex);
 
             for (var c = NumCascades - 1; c >= 0; c--) {
                 var isTop = c == NumCascades - 1;
-                var dst = (c & 1) == 0 ? owner._rcA : owner._rcB;
-                var srcParent = (c & 1) == 0 ? owner._rcB : owner._rcA;
+                var dst = (c & 1) == 0 ? rcA : rcB;
+                var srcParent = (c & 1) == 0 ? rcB : rcA;
 
-                // Top cascade never reads parent; bind _sceneTex so descriptor layout stays ShaderReadOnlyOptimal.
-                SetInput(2, isTop ? owner._sceneTex : srcParent);
+                // Top cascade never reads parent; bind sceneTex so descriptor layout stays ShaderReadOnlyOptimal.
+                SetInput(2, isTop ? sceneTex : srcParent);
 
                 var push = new CascadePush {
                     OriginX = snap.OriginX,
@@ -316,7 +343,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                     IsTopCascade = isTop ? 1f : 0f
                 };
                 SetPushConstants(in push);
-                RecordPass(ctx.CommandBuffer, ctx.SubmissionFrameIndex, dst);
+                RecordPass(ctx.CommandBuffer, frame, dst);
             }
         }
     }
@@ -328,14 +355,18 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             [0],
             BlendState.Opaque) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
-            if (featurePayload is not RcFrameSnapshot || owner._rcA == null || owner._giCurrent == null) {
+            var frame = ctx.SubmissionFrameIndex;
+            if (featurePayload is not RcFrameSnapshot || (uint)frame >= (uint)owner._giTargets.Length) {
                 return;
             }
 
-            SetInput(0, owner._rcA);
-            Output = owner._giCurrent;
+            var giTarget = owner._giTargets[frame];
+            SetInput(0, owner._rcA[frame]);
+            Output = giTarget;
             base.Record(in ctx, featurePayload);
-            owner._giWrittenOnGpu = true;
+
+            owner._giWrapper.GpuResource = giTarget.Color;
+            owner._lastGiFrame = frame;
         }
     }
 }

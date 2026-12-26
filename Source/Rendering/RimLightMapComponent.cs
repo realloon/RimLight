@@ -36,7 +36,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private Texture2D? _distTexture;
     private Texture2D? _emissiveTexture;
     private bool _gridDirty;
-    private bool _distNeedsRcUpdate;
+    private bool _casterDistDirty;
+    private bool _rcDistDirty;
     private bool _eventsSubscribed;
 
     private bool[] _skyOpen = [];
@@ -293,7 +294,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
-        _distNeedsRcUpdate = true;
+        _casterDistDirty = true;
+        _rcDistDirty = true;
     }
 
     public void PublishShaderGlobals() {
@@ -320,10 +322,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         } else {
             GiWindowReady = false;
             GlobalShaderState.SetVector(GiBoundsPropId, Vector4.Zero);
-            if (_distNeedsRcUpdate) {
+            if (_casterDistDirty) {
                 _distTexture!.SetPixels32(_distPixels);
                 _distTexture.Apply(updateMipmaps: false);
-                _distNeedsRcUpdate = false;
+                _casterDistDirty = false;
             }
         }
 
@@ -440,6 +442,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         var lights = GlowLightsRef(map.glowGrid);
         var cellIndices = map.cellIndices;
+        var fogGrid = map.fogGrid;
         if (lights.IsCreated && lights.Length > 0) {
             for (var i = 0; i < lights.Length; i++) {
                 var light = lights[i];
@@ -448,7 +451,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 }
 
                 var cellIdx = cellIndices.CellToIndex(light.position);
-                if ((uint)cellIdx >= (uint)cellCount) {
+                if ((uint)cellIdx >= (uint)cellCount || fogGrid.IsFogged(cellIdx)) {
                     continue;
                 }
 
@@ -484,10 +487,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _emissiveUploaded = true;
             _emissiveTexture.SetPixels32(_emissivePixels);
             _emissiveTexture.Apply(updateMipmaps: false);
-            _distNeedsRcUpdate = true;
+            _rcDistDirty = true;
         }
 
-        if (!_distNeedsRcUpdate) {
+        if (!_rcDistDirty) {
             return;
         }
 
@@ -507,7 +510,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         _distTexture!.SetPixels32(_distPixels);
         _distTexture.Apply(updateMipmaps: false);
-        _distNeedsRcUpdate = false;
+        _rcDistDirty = false;
+        _casterDistDirty = false;
     }
 
     private static bool IsValidLight(in GlowLight light) =>
@@ -630,7 +634,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _emissivePixels = new Color32[cellCount];
         _uploadedEmissiveBytes = new byte[cellCount * 4];
         _emissiveUploaded = false;
-        _distNeedsRcUpdate = false;
+        _casterDistDirty = false;
+        _rcDistDirty = false;
     }
 
     private void DisposeGridTexture() {
