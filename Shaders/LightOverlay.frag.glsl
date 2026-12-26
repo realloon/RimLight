@@ -19,15 +19,25 @@ layout(set = 2, binding = 0) uniform MaterialUniforms {
 layout(set = 2, binding = 1) uniform sampler2D _RimLightWorldGrid;
 
 // 2 x MaxLights RGBA32F:
-//   (0, i) = (posX, posZ, radius, overlightRadius)
+//   (0, i) = (posX, posZ, radius, lightSafeWallDist)
 //   (1, i) = (colorR, colorG, colorB, unused)
 layout(set = 2, binding = 2) uniform sampler2D _RimLightLights;
+
+// R = safe distance (/ 63.75) to nearest light-blocking wall, G = safe distance (/ 63.75) to nearest sun caster
+layout(set = 2, binding = 3) uniform sampler2D _RimLightDistGrid;
 
 vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
         return vec4(1.0, 0.0, 1.0, 0.0);
     }
     return texelFetch(_RimLightWorldGrid, cell, 0);
+}
+
+vec2 fetchSafeDist(ivec2 cell, ivec2 mapSize) {
+    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
+        return vec2(63.75);
+    }
+    return texelFetch(_RimLightDistGrid, cell, 0).rg * 63.75;
 }
 
 // Returns x = wall-aware interpolated sky visibility, yz = wall-aware gradient pointing toward open sky
@@ -164,25 +174,44 @@ float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 c
         return 1.0;
     }
 
+    float castLen = length(castVec);
+    float targetCasterSafeDist = fetchSafeDist(ivec2(floor(worldXZ)), mapSize).g;
+    if (targetCasterSafeDist > castLen * (1.0 - selfHeight) + 0.25) {
+        return 1.0;
+    }
+
     if (softness <= 0.001) {
         return traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
     }
 
-    // Angular penumbra sampling: crisp at wall base, naturally softening with shadow distance
+    // Angular penumbra sampling: trace outer bounds first and skip intermediate rays outside penumbra edges
     float maxAngle = softness * 0.075;
-    const float offsets[5] = float[5](-1.0, -0.5, 0.0, 0.5, 1.0);
-    const float weights[5] = float[5](0.15, 0.22, 0.26, 0.22, 0.15);
+    float cMax = cos(maxAngle);
+    float sMax = sin(maxAngle);
+    vec2 castNeg = vec2(castVec.x * cMax + castVec.y * sMax, -castVec.x * sMax + castVec.y * cMax);
+    vec2 castPos = vec2(castVec.x * cMax - castVec.y * sMax,  castVec.x * sMax + castVec.y * cMax);
 
-    float vis = 0.0;
-    for (int s = 0; s < 5; s++) {
-        float a = offsets[s] * maxAngle;
-        float c = cos(a);
-        float sn = sin(a);
-        vec2 rotCast = vec2(castVec.x * c - castVec.y * sn, castVec.x * sn + castVec.y * c);
-        vis += traceSunShadowRay(worldXZ, rotCast, selfHeight, mapSize) * weights[s];
+    float vNeg = traceSunShadowRay(worldXZ, castNeg, selfHeight, mapSize);
+    float vPos = traceSunShadowRay(worldXZ, castPos, selfHeight, mapSize);
+    if (vNeg == vPos && castLen <= 5.0) {
+        return vNeg;
     }
 
-    return vis;
+    float vMid = traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
+    if (vNeg == vPos && vMid == vNeg) {
+        return vNeg;
+    }
+
+    float cHalf = cos(maxAngle * 0.5);
+    float sHalf = sin(maxAngle * 0.5);
+    vec2 castNegHalf = vec2(castVec.x * cHalf + castVec.y * sHalf, -castVec.x * sHalf + castVec.y * cHalf);
+    vec2 castPosHalf = vec2(castVec.x * cHalf - castVec.y * sHalf,  castVec.x * sHalf + castVec.y * cHalf);
+
+    return vNeg * 0.15
+         + traceSunShadowRay(worldXZ, castNegHalf, selfHeight, mapSize) * 0.22
+         + vMid * 0.26
+         + traceSunShadowRay(worldXZ, castPosHalf, selfHeight, mapSize) * 0.22
+         + vPos * 0.15;
 }
 
 vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
@@ -256,15 +285,33 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     return mix(indoorBase, entranceLight, spill);
 }
 
-// Exact 2D grid DDA raycast from origin to target.
+// Exact 2D grid DDA raycast from origin to target with distance-field empty-space pre-skip.
 // Skips testing both origin cell and target cell so walls facing a light stay illuminated while blocking behind them.
 float traceShadowRay(vec2 origin, vec2 target, ivec2 targetCell, ivec2 mapSize) {
+    vec2 delta = target - origin;
+    float totalDist = length(delta);
+    if (totalDist > 1.5) {
+        vec2 dir = delta / totalDist;
+        float leap = 0.0;
+        for (int k = 0; k < 6; k++) {
+            float safe = fetchSafeDist(ivec2(floor(origin + dir * leap)), mapSize).r;
+            if (safe <= 0.75) {
+                break;
+            }
+            leap += safe;
+            if (leap >= totalDist) {
+                return 1.0;
+            }
+        }
+        origin += dir * leap;
+        delta = target - origin;
+    }
+
     ivec2 cell = ivec2(floor(origin));
     if (cell == targetCell) {
         return 1.0;
     }
 
-    vec2 delta = target - origin;
     ivec2 stepDir = ivec2(delta.x >= 0.0 ? 1 : -1, delta.y >= 0.0 ? 1 : -1);
 
     vec2 tDelta = vec2(
@@ -307,7 +354,7 @@ float traceShadowRay(vec2 origin, vec2 target, ivec2 targetCell, ivec2 mapSize) 
     return 1.0;
 }
 
-float traceSoftShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, ivec2 mapSize, float softness) {
+float traceSoftShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, ivec2 mapSize, float softness, float lightSafeDist) {
     ivec2 lightCell = ivec2(floor(lightPos));
     if (lightCell == targetCell) {
         return 1.0;
@@ -326,24 +373,44 @@ float traceSoftShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, ivec2 map
     vec2 perp = vec2(-toTarget.y, toTarget.x) / len;
     float bulbRadius = softness * 0.42;
 
-    const float offsets[5] = float[5](-1.0, -0.5, 0.0, 0.5, 1.0);
-    const float weights[5] = float[5](0.15, 0.22, 0.26, 0.22, 0.15);
+    vec2 oNeg = lightPos - perp * bulbRadius;
+    if (fetchCell(ivec2(floor(oNeg)), mapSize).g > 0.5) oNeg = lightPos;
+    float vNeg = traceShadowRay(oNeg, targetPos, targetCell, mapSize);
 
-    float vis = 0.0;
-    for (int s = 0; s < 5; s++) {
-        vec2 sampleOrigin = lightPos + perp * (offsets[s] * bulbRadius);
-        if (fetchCell(ivec2(floor(sampleOrigin)), mapSize).g > 0.5) {
-            sampleOrigin = lightPos;
+    vec2 oPos = lightPos + perp * bulbRadius;
+    if (fetchCell(ivec2(floor(oPos)), mapSize).g > 0.5) oPos = lightPos;
+    float vPos = traceShadowRay(oPos, targetPos, targetCell, mapSize);
+
+    // Fast path: skip intermediate rays when outer penumbra bounds agree
+    float vMid;
+    if (vNeg == vPos) {
+        if (lightSafeDist > 0.5) {
+            return vNeg;
         }
-        vis += traceShadowRay(sampleOrigin, targetPos, targetCell, mapSize) * weights[s];
+
+        vMid = traceShadowRay(lightPos, targetPos, targetCell, mapSize);
+        if (vMid == vNeg) {
+            return vNeg;
+        }
+    } else {
+        vMid = traceShadowRay(lightPos, targetPos, targetCell, mapSize);
     }
 
-    return vis;
+    vec2 oNegHalf = lightPos - perp * (0.5 * bulbRadius);
+    if (fetchCell(ivec2(floor(oNegHalf)), mapSize).g > 0.5) oNegHalf = lightPos;
+    vec2 oPosHalf = lightPos + perp * (0.5 * bulbRadius);
+    if (fetchCell(ivec2(floor(oPosHalf)), mapSize).g > 0.5) oPosHalf = lightPos;
+
+    return vNeg * 0.15
+         + traceShadowRay(oNegHalf, targetPos, targetCell, mapSize) * 0.22
+         + vMid * 0.26
+         + traceShadowRay(oPosHalf, targetPos, targetCell, mapSize) * 0.22
+         + vPos * 0.15;
 }
 
-float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool targetIsWall, ivec2 mapSize, float softness) {
+float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool targetIsWall, ivec2 mapSize, float softness, float lightSafeDist) {
     if (!targetIsWall) {
-        return traceSoftShadow(lightPos, targetPos, targetCell, mapSize, softness);
+        return traceSoftShadow(lightPos, targetPos, targetCell, mapSize, softness, lightSafeDist);
     }
 
     // For light-blocking wall/door tiles, test visibility at the exposed face(s) facing the light
@@ -360,7 +427,7 @@ float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool t
             sx > 0 ? float(targetCell.x) + 1.01 : float(targetCell.x) - 0.01,
             clamp(targetPos.y, float(targetCell.y) + 0.02, float(targetCell.y) + 0.98)
         );
-        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness));
+        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness, lightSafeDist));
     }
 
     if (openZ) {
@@ -368,7 +435,7 @@ float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool t
             clamp(targetPos.x, float(targetCell.x) + 0.02, float(targetCell.x) + 0.98),
             sz > 0 ? float(targetCell.y) + 1.01 : float(targetCell.y) - 0.01
         );
-        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness));
+        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness, lightSafeDist));
     }
 
     if (!openX && !openZ && fetchCell(targetCell + ivec2(sx, sz), mapSize).g < 0.5) {
@@ -376,7 +443,7 @@ float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool t
             sx > 0 ? float(targetCell.x) + 1.01 : float(targetCell.x) - 0.01,
             sz > 0 ? float(targetCell.y) + 1.01 : float(targetCell.y) - 0.01
         );
-        vis = traceSoftShadow(lightPos, cornerPos, ivec2(floor(cornerPos)), mapSize, softness);
+        vis = traceSoftShadow(lightPos, cornerPos, ivec2(floor(cornerPos)), mapSize, softness, lightSafeDist);
     }
 
     return vis;
@@ -394,6 +461,8 @@ vec3 computePointLights(vec2 worldXZ, ivec2 mapSize) {
     bool castShadows = shadowSoftness >= 0.0;
     ivec2 targetCell = ivec2(floor(worldXZ));
     bool targetIsWall = fetchCell(targetCell, mapSize).g > 0.5;
+    float targetSafeDist = (castShadows && !targetIsWall) ? fetchSafeDist(targetCell, mapSize).r : 0.0;
+    float bulbRadius = castShadows ? shadowSoftness * 0.42 : 0.0;
 
     vec3 sum = vec3(0.0);
     for (int i = 0; i < count; i++) {
@@ -413,9 +482,10 @@ vec3 computePointLights(vec2 worldXZ, ivec2 mapSize) {
             continue;
         }
 
-        float shadow = castShadows
-            ? computeLightShadow(posRad.xy, worldXZ, targetCell, targetIsWall, mapSize, shadowSoftness)
-            : 1.0;
+        float shadow = 1.0;
+        if (castShadows && (targetIsWall || posRad.w + targetSafeDist <= dist + bulbRadius)) {
+            shadow = computeLightShadow(posRad.xy, worldXZ, targetCell, targetIsWall, mapSize, shadowSoftness, posRad.w);
+        }
 
         if (shadow <= 0.0005) {
             continue;

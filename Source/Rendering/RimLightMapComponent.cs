@@ -13,8 +13,12 @@ namespace RimLight.Rendering;
 public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposable {
     private const int MaxLights = 128;
     private const int FloatsPerLight = 8;
+    private const float MaxSafeDist = 63.75f;
+    private const float DistQuantScale = 4f;
+    private const float CellMargin = 1.42f;
 
     private static readonly int WorldGridPropId = ShaderPropertyId.GetOrCreate("_RimLightWorldGrid");
+    private static readonly int DistGridPropId = ShaderPropertyId.GetOrCreate("_RimLightDistGrid");
     private static readonly int LightsPropId = ShaderPropertyId.GetOrCreate("_RimLightLights");
     private static readonly int LightingPropId = ShaderPropertyId.GetOrCreate("_RimLightLighting");
     private static readonly int EnvPropId = ShaderPropertyId.GetOrCreate("_RimLightEnv");
@@ -27,9 +31,11 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         AccessTools.FieldRefAccess<GlowGrid, NativeList<GlowLight>>("lights");
 
     private static Texture2D? _boundGridTexture;
+    private static Texture2D? _boundDistTexture;
     private static Texture2D? _boundLightsTexture;
 
     private Texture2D? _gridTexture;
+    private Texture2D? _distTexture;
     private Texture2D? _lightsTexture;
     private bool _gridDirty;
     private bool _eventsSubscribed;
@@ -39,7 +45,11 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private bool[] _blockLight = [];
     private float[] _skyLight = [];
     private float[] _skyLightScratch = [];
+    private float[] _wallDist = [];
+    private float[] _casterDist = [];
+    private float[] _wallSafeDist = [];
     private Color32[] _pixels = [];
+    private Color32[] _distPixels = [];
 
     private readonly float[] _lightFloats = new float[MaxLights * FloatsPerLight];
     private readonly byte[] _uploadedLightBytes = new byte[MaxLights * FloatsPerLight * sizeof(float)];
@@ -248,6 +258,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         (_skyLight, _skyLightScratch) = (_skyLightScratch, _skyLight);
 
+        const float initDist = MaxSafeDist + CellMargin;
         for (var i = 0; i < cellCount; i++) {
             var roof = roofGrid.RoofAt(i);
             var edifice = edifices[i];
@@ -262,10 +273,28 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             var b = (byte)Math.Clamp((int)MathF.Round(_skyLight[i] * 255f), 0, 255);
             var a = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
             _pixels[i] = new Color32(r, g, b, a);
+
+            _wallDist[i] = _blockLight[i] ? 0f : initDist;
+            _casterDist[i] = sunHeight > 0.001f ? 0f : initDist;
+        }
+
+        ComputeDistanceField(_wallDist, width, height);
+        ComputeDistanceField(_casterDist, width, height);
+
+        for (var i = 0; i < cellCount; i++) {
+            var safeWall = MathF.Max(0f, _wallDist[i] - CellMargin);
+            var safeCaster = MathF.Max(0f, _casterDist[i] - CellMargin);
+            var wallQuant = (byte)Math.Clamp((int)MathF.Floor(safeWall * DistQuantScale), 0, 255);
+            var casterQuant = (byte)Math.Clamp((int)MathF.Floor(safeCaster * DistQuantScale), 0, 255);
+            _wallSafeDist[i] = wallQuant / DistQuantScale;
+            _distPixels[i] = new Color32(wallQuant, casterQuant, 0, 255);
         }
 
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
+
+        _distTexture!.SetPixels32(_distPixels);
+        _distTexture.Apply(updateMipmaps: false);
     }
 
     public void PublishShaderGlobals() {
@@ -280,6 +309,11 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         if (_boundGridTexture != _gridTexture) {
             GlobalShaderState.SetTexture(WorldGridPropId, _gridTexture);
             _boundGridTexture = _gridTexture;
+        }
+
+        if (_distTexture != null && _boundDistTexture != _distTexture) {
+            GlobalShaderState.SetTexture(DistGridPropId, _distTexture);
+            _boundDistTexture = _distTexture;
         }
 
         var s = RimLightMod.Settings;
@@ -364,45 +398,36 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var count = 0;
 
         if (lights.IsCreated && lights.Length > 0) {
-            if (lights.Length <= MaxLights) {
-                for (var i = 0; i < lights.Length; i++) {
-                    var light = lights[i];
-                    if (IsValidLight(in light)) {
-                        WriteLight(count++, in light);
-                    }
-                }
-            } else {
-                var view = Find.CameraDriver.CurrentViewRect;
-                var centerX = (view.minX + view.maxX) * 0.5f;
-                var centerZ = (view.minZ + view.maxZ) * 0.5f;
-                _visibleCandidates.Clear();
+            var view = Find.CameraDriver.CurrentViewRect;
+            var centerX = (view.minX + view.maxX) * 0.5f;
+            var centerZ = (view.minZ + view.maxZ) * 0.5f;
+            _visibleCandidates.Clear();
 
-                for (var i = 0; i < lights.Length; i++) {
-                    var light = lights[i];
-                    if (!IsValidLight(in light)) {
-                        continue;
-                    }
-
-                    var pad = (int)MathF.Ceiling(light.glowRadius * radiusScale) + 2;
-                    if (light.position.x + pad < view.minX || light.position.x - pad > view.maxX ||
-                        light.position.z + pad < view.minZ || light.position.z - pad > view.maxZ) {
-                        continue;
-                    }
-
-                    var dx = light.position.x + 0.5f - centerX;
-                    var dz = light.position.z + 0.5f - centerZ;
-                    _visibleCandidates.Add((i, dx * dx + dz * dz));
+            for (var i = 0; i < lights.Length; i++) {
+                var light = lights[i];
+                if (!IsValidLight(in light)) {
+                    continue;
                 }
 
-                if (_visibleCandidates.Count > MaxLights) {
-                    _visibleCandidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
+                var pad = (int)MathF.Ceiling(light.glowRadius * radiusScale) + 2;
+                if (light.position.x + pad < view.minX || light.position.x - pad > view.maxX ||
+                    light.position.z + pad < view.minZ || light.position.z - pad > view.maxZ) {
+                    continue;
                 }
 
-                var take = Math.Min(_visibleCandidates.Count, MaxLights);
-                for (var i = 0; i < take; i++) {
-                    var light = lights[_visibleCandidates[i].Index];
-                    WriteLight(count++, in light);
-                }
+                var dx = light.position.x + 0.5f - centerX;
+                var dz = light.position.z + 0.5f - centerZ;
+                _visibleCandidates.Add((i, dx * dx + dz * dz));
+            }
+
+            if (_visibleCandidates.Count > MaxLights) {
+                _visibleCandidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
+            }
+
+            var take = Math.Min(_visibleCandidates.Count, MaxLights);
+            for (var i = 0; i < take; i++) {
+                var light = lights[_visibleCandidates[i].Index];
+                WriteLight(count++, in light);
             }
         }
 
@@ -429,14 +454,81 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
     private void WriteLight(int slot, in GlowLight light) {
         var o = slot * FloatsPerLight;
+        var cellIdx = map.cellIndices.CellToIndex(light.position);
+        var lightSafeDist = (uint)cellIdx < (uint)_wallSafeDist.Length ? _wallSafeDist[cellIdx] : 0f;
+
         _lightFloats[o] = light.position.x + 0.5f;
         _lightFloats[o + 1] = light.position.z + 0.5f;
         _lightFloats[o + 2] = light.glowRadius;
-        _lightFloats[o + 3] = light.overlightRadius;
+        _lightFloats[o + 3] = lightSafeDist;
         _lightFloats[o + 4] = light.glowColor.r / 255f;
         _lightFloats[o + 5] = light.glowColor.g / 255f;
         _lightFloats[o + 6] = light.glowColor.b / 255f;
         _lightFloats[o + 7] = 0f;
+    }
+
+    // Two-pass Chamfer distance transform with weights (0.92, 1.30), proven <= exact Euclidean distance everywhere
+    private static void ComputeDistanceField(float[] dist, int width, int height) {
+        const float cardinal = 0.92f;
+        const float diagonal = 1.30f;
+
+        for (var z = 0; z < height; z++) {
+            var row = z * width;
+            var prevRow = row - width;
+            for (var x = 0; x < width; x++) {
+                var idx = row + x;
+                var d = dist[idx];
+                if (d == 0f) {
+                    continue;
+                }
+
+                if (x > 0) {
+                    d = MathF.Min(d, dist[idx - 1] + cardinal);
+                }
+
+                if (z > 0) {
+                    d = MathF.Min(d, dist[prevRow + x] + cardinal);
+                    if (x > 0) {
+                        d = MathF.Min(d, dist[prevRow + x - 1] + diagonal);
+                    }
+
+                    if (x + 1 < width) {
+                        d = MathF.Min(d, dist[prevRow + x + 1] + diagonal);
+                    }
+                }
+
+                dist[idx] = d;
+            }
+        }
+
+        for (var z = height - 1; z >= 0; z--) {
+            var row = z * width;
+            var nextRow = row + width;
+            for (var x = width - 1; x >= 0; x--) {
+                var idx = row + x;
+                var d = dist[idx];
+                if (d == 0f) {
+                    continue;
+                }
+
+                if (x + 1 < width) {
+                    d = MathF.Min(d, dist[idx + 1] + cardinal);
+                }
+
+                if (z + 1 < height) {
+                    d = MathF.Min(d, dist[nextRow + x] + cardinal);
+                    if (x > 0) {
+                        d = MathF.Min(d, dist[nextRow + x - 1] + diagonal);
+                    }
+
+                    if (x + 1 < width) {
+                        d = MathF.Min(d, dist[nextRow + x + 1] + diagonal);
+                    }
+                }
+
+                dist[idx] = d;
+            }
+        }
     }
 
     private void EnsureLightsTexture() {
@@ -474,25 +566,48 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             wrapMode = TextureWrapMode.Clamp
         };
 
+        _distTexture = new Texture2D(
+            width,
+            height,
+            LoadedTextureFormat.Rgba32,
+            mipChain: false,
+            linear: true) {
+            Name = "RimLightDistGrid",
+            filterMode = FilterMode.Point,
+            wrapMode = TextureWrapMode.Clamp
+        };
+
         _skyOpen = new bool[cellCount];
         _wallSkyLit = new bool[cellCount];
         _blockLight = new bool[cellCount];
         _skyLight = new float[cellCount];
         _skyLightScratch = new float[cellCount];
+        _wallDist = new float[cellCount];
+        _casterDist = new float[cellCount];
+        _wallSafeDist = new float[cellCount];
         _pixels = new Color32[cellCount];
+        _distPixels = new Color32[cellCount];
     }
 
     private void DisposeGridTexture() {
-        if (_gridTexture == null) {
-            return;
+        if (_gridTexture != null) {
+            if (_boundGridTexture == _gridTexture) {
+                GlobalShaderState.SetTexture(WorldGridPropId, Texture2D.whiteTexture);
+                _boundGridTexture = null;
+            }
+
+            _gridTexture.Dispose();
+            _gridTexture = null;
         }
 
-        if (_boundGridTexture == _gridTexture) {
-            GlobalShaderState.SetTexture(WorldGridPropId, Texture2D.whiteTexture);
-            _boundGridTexture = null;
-        }
+        if (_distTexture != null) {
+            if (_boundDistTexture == _distTexture) {
+                GlobalShaderState.SetTexture(DistGridPropId, Texture2D.whiteTexture);
+                _boundDistTexture = null;
+            }
 
-        _gridTexture.Dispose();
-        _gridTexture = null;
+            _distTexture.Dispose();
+            _distTexture = null;
+        }
     }
 }
