@@ -11,20 +11,19 @@ using Waylith.Rendering;
 namespace RimLight.Rendering;
 
 public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposable {
-    private const int MaxLights = 128;
-    private const int FloatsPerLight = 8;
     private const float MaxSafeDist = 63.75f;
     private const float DistQuantScale = 4f;
     private const float CellMargin = 1.42f;
+    private const float MaxEmissiveHdr = 16f;
 
     private static readonly int WorldGridPropId = ShaderPropertyId.GetOrCreate("_RimLightWorldGrid");
     private static readonly int DistGridPropId = ShaderPropertyId.GetOrCreate("_RimLightDistGrid");
-    private static readonly int LightsPropId = ShaderPropertyId.GetOrCreate("_RimLightLights");
     private static readonly int LightingPropId = ShaderPropertyId.GetOrCreate("_RimLightLighting");
     private static readonly int EnvPropId = ShaderPropertyId.GetOrCreate("_RimLightEnv");
     private static readonly int PointPropId = ShaderPropertyId.GetOrCreate("_RimLightPoint");
     private static readonly int SunPropId = ShaderPropertyId.GetOrCreate("_RimLightSun");
     private static readonly int SunStylePropId = ShaderPropertyId.GetOrCreate("_RimLightSunStyle");
+    private static readonly int GiBoundsPropId = ShaderPropertyId.GetOrCreate("_RimLightGIBounds");
     private static readonly int CastVectPropId = ShaderPropertyId.GetOrCreate("_CastVect");
 
     private static readonly AccessTools.FieldRef<GlowGrid, NativeList<GlowLight>> GlowLightsRef =
@@ -32,12 +31,12 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
     private static Texture2D? _boundGridTexture;
     private static Texture2D? _boundDistTexture;
-    private static Texture2D? _boundLightsTexture;
 
     private Texture2D? _gridTexture;
     private Texture2D? _distTexture;
-    private Texture2D? _lightsTexture;
+    private Texture2D? _emissiveTexture;
     private bool _gridDirty;
+    private bool _distNeedsRcUpdate;
     private bool _eventsSubscribed;
 
     private bool[] _skyOpen = [];
@@ -45,16 +44,23 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private bool[] _blockLight = [];
     private float[] _skyLight = [];
     private float[] _skyLightScratch = [];
-    private float[] _wallDist = [];
     private float[] _casterDist = [];
-    private float[] _wallSafeDist = [];
+    private float[] _rcStopDist = [];
     private Color32[] _pixels = [];
     private Color32[] _distPixels = [];
+    private float[] _emissiveAccum = [];
+    private Color32[] _emissivePixels = [];
+    private byte[] _uploadedEmissiveBytes = [];
+    private bool _emissiveUploaded;
+    private bool _giWindowInit;
 
-    private readonly float[] _lightFloats = new float[MaxLights * FloatsPerLight];
-    private readonly byte[] _uploadedLightBytes = new byte[MaxLights * FloatsPerLight * sizeof(float)];
-    private readonly List<(int Index, float DistSq)> _visibleCandidates = new(256);
-    private int _uploadedLightCount = -1;
+    internal Texture2D? WorldGridTexture => _gridTexture;
+    internal Texture2D? DistGridTexture => _distTexture;
+    internal Texture2D? EmissiveGridTexture => _emissiveTexture;
+    internal float GiOriginX { get; private set; }
+    internal float GiOriginZ { get; private set; }
+    internal float GiSpanTiles { get; private set; }
+    internal bool GiWindowReady { get; private set; }
 
     public override void FinalizeInit() {
         base.FinalizeInit();
@@ -269,32 +275,25 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                     : edifice?.def.staticSunShadowHeight ?? 0f;
 
             var r = (byte)(_skyOpen[i] || _wallSkyLit[i] ? 255 : 0);
-            var g = (byte)(_blockLight[i] ? 255 : 0);
+            // G: 0 = open air/open door, 180 = closed door (still > 0.5 opaque), 255 = solid wall/rock
+            var g = _blockLight[i] ? edifice is Building_Door ? (byte)180 : (byte)255 : (byte)0;
             var b = (byte)Math.Clamp((int)MathF.Round(_skyLight[i] * 255f), 0, 255);
             var a = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
             _pixels[i] = new Color32(r, g, b, a);
-
-            _wallDist[i] = _blockLight[i] ? 0f : initDist;
             _casterDist[i] = sunHeight > 0.001f ? 0f : initDist;
         }
 
-        ComputeDistanceField(_wallDist, width, height);
         ComputeDistanceField(_casterDist, width, height);
 
         for (var i = 0; i < cellCount; i++) {
-            var safeWall = MathF.Max(0f, _wallDist[i] - CellMargin);
             var safeCaster = MathF.Max(0f, _casterDist[i] - CellMargin);
-            var wallQuant = (byte)Math.Clamp((int)MathF.Floor(safeWall * DistQuantScale), 0, 255);
             var casterQuant = (byte)Math.Clamp((int)MathF.Floor(safeCaster * DistQuantScale), 0, 255);
-            _wallSafeDist[i] = wallQuant / DistQuantScale;
-            _distPixels[i] = new Color32(wallQuant, casterQuant, 0, 255);
+            _distPixels[i] = new Color32(casterQuant, 0, 0, 255);
         }
 
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
-
-        _distTexture!.SetPixels32(_distPixels);
-        _distTexture.Apply(updateMipmaps: false);
+        _distNeedsRcUpdate = true;
     }
 
     public void PublishShaderGlobals() {
@@ -311,28 +310,36 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _boundGridTexture = _gridTexture;
         }
 
+        var s = RimLightMod.Settings;
+        var takeover = s.Enabled && s.LightingEnabled;
+        var useRc = takeover && s.PointLightsEnabled;
+
+        if (useRc) {
+            UpdateEmissiveGrid(s.PointLightRadiusScale);
+            UpdateRadianceWindow();
+        } else {
+            GiWindowReady = false;
+            GlobalShaderState.SetVector(GiBoundsPropId, Vector4.Zero);
+            if (_distNeedsRcUpdate) {
+                _distTexture!.SetPixels32(_distPixels);
+                _distTexture.Apply(updateMipmaps: false);
+                _distNeedsRcUpdate = false;
+            }
+        }
+
         if (_distTexture != null && _boundDistTexture != _distTexture) {
             GlobalShaderState.SetTexture(DistGridPropId, _distTexture);
             _boundDistTexture = _distTexture;
-        }
-
-        var s = RimLightMod.Settings;
-        var takeover = s.Enabled && s.LightingEnabled;
-        var lightCount = takeover && s.PointLightsEnabled ? UpdateLightsTexture(s.PointLightRadiusScale) : 0;
-
-        if (_lightsTexture != null && _boundLightsTexture != _lightsTexture) {
-            GlobalShaderState.SetTexture(LightsPropId, _lightsTexture);
-            _boundLightsTexture = _lightsTexture;
         }
 
         GlobalShaderState.SetVector(LightingPropId,
             new Vector4(takeover ? 1f : 0f, s.SkyLightEnabled ? 1f : 0f, s.SkyLightIntensity, s.NightDarkness));
         GlobalShaderState.SetVector(EnvPropId, new Vector4(s.IndoorAmbient, map.skyManager.CurSkyGlow, 0f, 0f));
         GlobalShaderState.SetVector(PointPropId, new Vector4(
-            lightCount,
+            useRc ? 1f : 0f,
             s.PointLightIntensity,
             s.PointLightRadiusScale,
-            s.PointLightShadowsEnabled ? s.PointLightShadowSoftness : -1f));
+            0f));
 
         PublishSunGlobals(s, takeover);
     }
@@ -377,95 +384,134 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
 
         DisposeGridTexture();
-
-        if (_lightsTexture != null) {
-            if (_boundLightsTexture == _lightsTexture) {
-                GlobalShaderState.SetTexture(LightsPropId, Texture2D.whiteTexture);
-                _boundLightsTexture = null;
-            }
-
-            _lightsTexture.Dispose();
-            _lightsTexture = null;
-        }
     }
 
     private void OnDoorStateChanged(Building_Door door) => _gridDirty = true;
 
-    private int UpdateLightsTexture(float radiusScale) {
-        EnsureLightsTexture();
+    // Published during MapDrawLayer.DrawLayer() strictly BEFORE SectionLayer_LightingOverlay submits LightOverlay,
+    // guaranteeing LightOverlay and RimLightRadianceFeature always share the exact same world window on the same frame.
+    private void UpdateRadianceWindow() {
+        var view = Find.CameraDriver.CurrentViewRect;
+        var viewSpan = Math.Max(view.Width, view.Height);
+
+        float nextSpan;
+        if (!_giWindowInit) {
+            nextSpan = viewSpan <= 38 ? 64f : viewSpan <= 88 ? 128f : 256f;
+        } else if (GiSpanTiles <= 64f) {
+            nextSpan = viewSpan > 46 ? (viewSpan > 98 ? 256f : 128f) : 64f;
+        } else if (GiSpanTiles <= 128f) {
+            nextSpan = viewSpan < 34 ? 64f : viewSpan > 98 ? 256f : 128f;
+        } else {
+            nextSpan = viewSpan < 82 ? (viewSpan < 34 ? 64f : 128f) : 256f;
+        }
+
+        var spanChanged = !_giWindowInit || MathF.Abs(nextSpan - GiSpanTiles) > 0.5f;
+        var margin = nextSpan * 0.16f;
+        var needsRecenter = spanChanged
+                            || view.minX < GiOriginX + margin
+                            || view.maxX + 1 > GiOriginX + nextSpan - margin
+                            || view.minZ < GiOriginZ + margin
+                            || view.maxZ + 1 > GiOriginZ + nextSpan - margin;
+
+        if (needsRecenter) {
+            var centerX = (view.minX + view.maxX + 1) * 0.5f;
+            var centerZ = (view.minZ + view.maxZ + 1) * 0.5f;
+            // Snap to 8-tile multiples so all 5 cascades (c = 0..4) remain phase-locked in world space.
+            GiOriginX = MathF.Floor((centerX - nextSpan * 0.5f) * 0.125f) * 8f;
+            GiOriginZ = MathF.Floor((centerZ - nextSpan * 0.5f) * 0.125f) * 8f;
+            GiSpanTiles = nextSpan;
+            _giWindowInit = true;
+        }
+
+        GiWindowReady = true;
+        GlobalShaderState.SetVector(GiBoundsPropId, new Vector4(GiOriginX, GiOriginZ, 1f / GiSpanTiles, 1f));
+    }
+
+    private void UpdateEmissiveGrid(float radiusScale) {
+        var width = map.Size.x;
+        var height = map.Size.z;
+        var cellCount = width * height;
+        if (_emissiveTexture == null || _emissivePixels.Length != cellCount) {
+            return;
+        }
+
+        Array.Clear(_emissiveAccum);
+        Array.Clear(_emissivePixels);
 
         var lights = GlowLightsRef(map.glowGrid);
-        var count = 0;
-
+        var cellIndices = map.cellIndices;
         if (lights.IsCreated && lights.Length > 0) {
-            var view = Find.CameraDriver.CurrentViewRect;
-            var centerX = (view.minX + view.maxX) * 0.5f;
-            var centerZ = (view.minZ + view.maxZ) * 0.5f;
-            _visibleCandidates.Clear();
-
             for (var i = 0; i < lights.Length; i++) {
                 var light = lights[i];
                 if (!IsValidLight(in light)) {
                     continue;
                 }
 
-                var pad = (int)MathF.Ceiling(light.glowRadius * radiusScale) + 2;
-                if (light.position.x + pad < view.minX || light.position.x - pad > view.maxX ||
-                    light.position.z + pad < view.minZ || light.position.z - pad > view.maxZ) {
+                var cellIdx = cellIndices.CellToIndex(light.position);
+                if ((uint)cellIdx >= (uint)cellCount) {
                     continue;
                 }
 
-                var dx = light.position.x + 0.5f - centerX;
-                var dz = light.position.z + 0.5f - centerZ;
-                _visibleCandidates.Add((i, dx * dx + dz * dz));
-            }
-
-            if (_visibleCandidates.Count > MaxLights) {
-                _visibleCandidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
-            }
-
-            var take = Math.Min(_visibleCandidates.Count, MaxLights);
-            for (var i = 0; i < take; i++) {
-                var light = lights[_visibleCandidates[i].Index];
-                WriteLight(count++, in light);
+                var radiusPower = MathF.Pow(MathF.Max(light.glowRadius * radiusScale, 0.5f) / 10f, 1.35f);
+                var o = cellIdx * 3;
+                _emissiveAccum[o] += light.glowColor.r / 255f * radiusPower;
+                _emissiveAccum[o + 1] += light.glowColor.g / 255f * radiusPower;
+                _emissiveAccum[o + 2] += light.glowColor.b / 255f * radiusPower;
             }
         }
 
-        var activeBytes = count * FloatsPerLight * sizeof(float);
-        var srcBytes = MemoryMarshal.AsBytes(_lightFloats.AsSpan(0, count * FloatsPerLight));
+        const float invMaxHdr = 1f / MaxEmissiveHdr;
+        for (var i = 0; i < cellCount; i++) {
+            var o = i * 3;
+            var r = _emissiveAccum[o];
+            var g = _emissiveAccum[o + 1];
+            var b = _emissiveAccum[o + 2];
+            if (r <= 0.0001f && g <= 0.0001f && b <= 0.0001f) {
+                continue;
+            }
 
-        if (count != _uploadedLightCount || !srcBytes.SequenceEqual(_uploadedLightBytes.AsSpan(0, activeBytes))) {
-            srcBytes.CopyTo(_uploadedLightBytes);
-            _uploadedLightCount = count;
-            _lightsTexture!.ReplaceCpuData(
-                2,
-                MaxLights,
-                LoadedTextureFormat.RgbaFloat,
-                [_uploadedLightBytes],
-                1,
-                linear: true);
+            _emissivePixels[i] = new Color32(
+                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(r * invMaxHdr, 1f)) * 255f), 0, 255),
+                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(g * invMaxHdr, 1f)) * 255f), 0, 255),
+                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(b * invMaxHdr, 1f)) * 255f), 0, 255),
+                255);
         }
 
-        return count;
+        var srcBytes = MemoryMarshal.AsBytes(_emissivePixels.AsSpan());
+        var emissiveChanged = !_emissiveUploaded || !srcBytes.SequenceEqual(_uploadedEmissiveBytes);
+        if (emissiveChanged) {
+            srcBytes.CopyTo(_uploadedEmissiveBytes);
+            _emissiveUploaded = true;
+            _emissiveTexture.SetPixels32(_emissivePixels);
+            _emissiveTexture.Apply(updateMipmaps: false);
+            _distNeedsRcUpdate = true;
+        }
+
+        if (!_distNeedsRcUpdate) {
+            return;
+        }
+
+        const float initDist = MaxSafeDist + CellMargin;
+        for (var i = 0; i < cellCount; i++) {
+            _rcStopDist[i] = _blockLight[i] || _emissivePixels[i].a > 0 ? 0f : initDist;
+        }
+
+        ComputeDistanceField(_rcStopDist, width, height);
+
+        for (var i = 0; i < cellCount; i++) {
+            var safeStop = MathF.Max(0f, _rcStopDist[i] - CellMargin);
+            var stopQuant = (byte)Math.Clamp((int)MathF.Floor(safeStop * DistQuantScale), 0, 255);
+            var px = _distPixels[i];
+            _distPixels[i] = new Color32(px.r, stopQuant, 0, 255);
+        }
+
+        _distTexture!.SetPixels32(_distPixels);
+        _distTexture.Apply(updateMipmaps: false);
+        _distNeedsRcUpdate = false;
     }
 
     private static bool IsValidLight(in GlowLight light) =>
         light.glowRadius > 0.01f && (light.glowColor.r > 0 || light.glowColor.g > 0 || light.glowColor.b > 0);
-
-    private void WriteLight(int slot, in GlowLight light) {
-        var o = slot * FloatsPerLight;
-        var cellIdx = map.cellIndices.CellToIndex(light.position);
-        var lightSafeDist = (uint)cellIdx < (uint)_wallSafeDist.Length ? _wallSafeDist[cellIdx] : 0f;
-
-        _lightFloats[o] = light.position.x + 0.5f;
-        _lightFloats[o + 1] = light.position.z + 0.5f;
-        _lightFloats[o + 2] = light.glowRadius;
-        _lightFloats[o + 3] = lightSafeDist;
-        _lightFloats[o + 4] = light.glowColor.r / 255f;
-        _lightFloats[o + 5] = light.glowColor.g / 255f;
-        _lightFloats[o + 6] = light.glowColor.b / 255f;
-        _lightFloats[o + 7] = 0f;
-    }
 
     // Two-pass Chamfer distance transform with weights (0.92, 1.30), proven <= exact Euclidean distance everywhere
     private static void ComputeDistanceField(float[] dist, int width, int height) {
@@ -531,23 +577,6 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
     }
 
-    private void EnsureLightsTexture() {
-        if (_lightsTexture != null) {
-            return;
-        }
-
-        _lightsTexture = new Texture2D(
-            2,
-            MaxLights,
-            LoadedTextureFormat.RgbaFloat,
-            mipChain: false,
-            linear: true) {
-            Name = "RimLightLights",
-            filterMode = FilterMode.Point,
-            wrapMode = TextureWrapMode.Clamp
-        };
-    }
-
     private void EnsureGridBuffers(int width, int height, int cellCount) {
         if (_gridTexture != null && _gridTexture.width == width && _gridTexture.height == height) {
             return;
@@ -577,16 +606,31 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             wrapMode = TextureWrapMode.Clamp
         };
 
+        _emissiveTexture = new Texture2D(
+            width,
+            height,
+            LoadedTextureFormat.Rgba32,
+            mipChain: false,
+            linear: true) {
+            Name = "RimLightEmissiveGrid",
+            filterMode = FilterMode.Point,
+            wrapMode = TextureWrapMode.Clamp
+        };
+
         _skyOpen = new bool[cellCount];
         _wallSkyLit = new bool[cellCount];
         _blockLight = new bool[cellCount];
         _skyLight = new float[cellCount];
         _skyLightScratch = new float[cellCount];
-        _wallDist = new float[cellCount];
         _casterDist = new float[cellCount];
-        _wallSafeDist = new float[cellCount];
+        _rcStopDist = new float[cellCount];
         _pixels = new Color32[cellCount];
         _distPixels = new Color32[cellCount];
+        _emissiveAccum = new float[cellCount * 3];
+        _emissivePixels = new Color32[cellCount];
+        _uploadedEmissiveBytes = new byte[cellCount * 4];
+        _emissiveUploaded = false;
+        _distNeedsRcUpdate = false;
     }
 
     private void DisposeGridTexture() {
@@ -609,5 +653,12 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _distTexture.Dispose();
             _distTexture = null;
         }
+
+        if (_emissiveTexture != null) {
+            _emissiveTexture.Dispose();
+            _emissiveTexture = null;
+        }
+
+        _emissiveUploaded = false;
     }
 }

@@ -19,8 +19,7 @@ public sealed class RimLightSettings : ModSettings {
     private const bool DefaultPointLightsEnabled = true;
     private const float DefaultPointLightIntensity = 1.25f;
     private const float DefaultPointLightRadiusScale = 1.00f;
-    private const bool DefaultPointLightShadowsEnabled = true;
-    private const float DefaultPointLightShadowSoftness = 0.60f;
+    private const float DefaultIndirectBounce = 0.35f;
 
     private const bool DefaultBloomEnabled = true;
     private const float DefaultBloomIntensity = 0.65f;
@@ -48,8 +47,7 @@ public sealed class RimLightSettings : ModSettings {
     public bool PointLightsEnabled = DefaultPointLightsEnabled;
     public float PointLightIntensity = DefaultPointLightIntensity;
     public float PointLightRadiusScale = DefaultPointLightRadiusScale;
-    public bool PointLightShadowsEnabled = DefaultPointLightShadowsEnabled;
-    public float PointLightShadowSoftness = DefaultPointLightShadowSoftness;
+    public float IndirectBounce = DefaultIndirectBounce;
 
     public bool BloomEnabled = DefaultBloomEnabled;
     public float BloomIntensity = DefaultBloomIntensity;
@@ -78,8 +76,7 @@ public sealed class RimLightSettings : ModSettings {
         PointLightsEnabled = DefaultPointLightsEnabled;
         PointLightIntensity = DefaultPointLightIntensity;
         PointLightRadiusScale = DefaultPointLightRadiusScale;
-        PointLightShadowsEnabled = DefaultPointLightShadowsEnabled;
-        PointLightShadowSoftness = DefaultPointLightShadowSoftness;
+        IndirectBounce = DefaultIndirectBounce;
 
         BloomEnabled = DefaultBloomEnabled;
         BloomIntensity = DefaultBloomIntensity;
@@ -109,10 +106,7 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref PointLightsEnabled, nameof(PointLightsEnabled), DefaultPointLightsEnabled);
         Scribe_Values.Look(ref PointLightIntensity, nameof(PointLightIntensity), DefaultPointLightIntensity);
         Scribe_Values.Look(ref PointLightRadiusScale, nameof(PointLightRadiusScale), DefaultPointLightRadiusScale);
-        Scribe_Values.Look(ref PointLightShadowsEnabled, nameof(PointLightShadowsEnabled),
-            DefaultPointLightShadowsEnabled);
-        Scribe_Values.Look(ref PointLightShadowSoftness, nameof(PointLightShadowSoftness),
-            DefaultPointLightShadowSoftness);
+        Scribe_Values.Look(ref IndirectBounce, nameof(IndirectBounce), DefaultIndirectBounce);
 
         Scribe_Values.Look(ref BloomEnabled, nameof(BloomEnabled), DefaultBloomEnabled);
         Scribe_Values.Look(ref BloomIntensity, nameof(BloomIntensity), DefaultBloomIntensity);

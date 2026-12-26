@@ -14,8 +14,12 @@ internal static class RimLightPipeline {
 
         var vanillaPostFx = features.OfType<PostFxFeature>().Single();
         var vanillaComposite = vanillaPostFx.Passes.OfType<CompositePass>().Single();
-        var imguiIndex = Enumerable.Range(0, features.Count).First(i => features[i] is ImGuiRenderFeature);
 
+        renderer.InsertFeature(0, new RimLightRadianceFeature());
+
+        var updatedFeatures = renderer.Features;
+        var imguiIndex = Enumerable.Range(0, updatedFeatures.Count)
+            .First(i => updatedFeatures[i] is ImGuiRenderFeature);
         renderer.InsertFeature(imguiIndex, new RimLightRenderFeature(vanillaPostFx, vanillaComposite));
         Log.Message("[RimLight] Native Waylith render pipeline initialized.");
     }

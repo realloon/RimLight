@@ -92,15 +92,7 @@ internal sealed class RimLightSettingsView {
             BeginIndent(list);
             DrawSlider(list, "RimLight_PointLightIntensity", ref settings.PointLightIntensity, 0f, 2.5f);
             DrawSlider(list, "RimLight_PointLightRadiusScale", ref settings.PointLightRadiusScale, 0.5f, 2.0f);
-
-            list.CheckboxLabeled("RimLight_PointLightShadowsEnabled".Translate(),
-                ref settings.PointLightShadowsEnabled);
-            if (settings.PointLightShadowsEnabled) {
-                BeginIndent(list);
-                DrawSlider(list, "RimLight_PointLightShadowSoftness", ref settings.PointLightShadowSoftness, 0f, 1.0f);
-                EndIndent(list);
-            }
-
+            DrawSlider(list, "RimLight_IndirectBounce", ref settings.IndirectBounce, 0f, 0.75f);
             EndIndent(list);
         }
 

@@ -9,22 +9,21 @@ layout(set = 2, binding = 0) uniform MaterialUniforms {
     vec4 _Color;            // @color @default = vec4(1.0, 1.0, 1.0, 1.0) - vanilla sky color from SkyManager
     vec4 _RimLightLighting; // global: x = takeoverEnabled, y = skyEnabled, z = skyIntensity, w = nightDarkness
     vec4 _RimLightEnv;      // global: x = indoorAmbient, y = curSkyGlow, z = unused, w = unused
-    vec4 _RimLightPoint;    // global: x = lightCount, y = pointIntensity, z = radiusScale, w = shadowSoftness (<0 = off)
+    vec4 _RimLightPoint;    // global: x = pointEnabled, y = pointIntensity, z = radiusScale, w = unused
     vec4 _RimLightSun;      // global: xy = castVec (world XZ), z = sunShadowsEnabled, w = effectiveShadowStrength
     vec4 _RimLightSunStyle; // global: x = shadowContrast, y = shadowSoftness, z = dawnDuskTint, w = celestialSunGlow
+    vec4 _RimLightGIBounds; // global: xy = giOriginXZ, z = invGiSpanTiles, w = giActive (0 or 1)
 } u;
 
-// R = skyOpen (or exterior wall top), G = blockLight (wall/closed door),
+// R = skyOpen (or exterior wall top), G = blockLight (0 = open, 0.7 = closed door, 1.0 = solid wall/rock),
 // B = wall-aware soft sky spill, A = sunShadowHeight (0..1: roof = 1.0, walls/barricades = staticSunShadowHeight)
 layout(set = 2, binding = 1) uniform sampler2D _RimLightWorldGrid;
 
-// 2 x MaxLights RGBA32F:
-//   (0, i) = (posX, posZ, radius, lightSafeWallDist)
-//   (1, i) = (colorR, colorG, colorB, unused)
-layout(set = 2, binding = 2) uniform sampler2D _RimLightLights;
+// R = safe distance (/ 63.75) to nearest sun caster, G = safe distance (/ 63.75) to nearest RC wall/emitter
+layout(set = 2, binding = 2) uniform sampler2D _RimLightDistGrid;
 
-// R = safe distance (/ 63.75) to nearest light-blocking wall, G = safe distance (/ 63.75) to nearest sun caster
-layout(set = 2, binding = 3) uniform sampler2D _RimLightDistGrid;
+// 256 x 256 HDR world-space 2D GI irradiance resolved from Radiance Cascades
+layout(set = 2, binding = 3) uniform sampler2D _RimLightGI;
 
 vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
@@ -33,11 +32,11 @@ vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     return texelFetch(_RimLightWorldGrid, cell, 0);
 }
 
-vec2 fetchSafeDist(ivec2 cell, ivec2 mapSize) {
+float fetchCasterSafeDist(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
-        return vec2(63.75);
+        return 63.75;
     }
-    return texelFetch(_RimLightDistGrid, cell, 0).rg * 63.75;
+    return texelFetch(_RimLightDistGrid, cell, 0).r * 63.75;
 }
 
 // Returns x = wall-aware interpolated sky visibility, yz = wall-aware gradient pointing toward open sky
@@ -175,7 +174,7 @@ float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 c
     }
 
     float castLen = length(castVec);
-    float targetCasterSafeDist = fetchSafeDist(ivec2(floor(worldXZ)), mapSize).g;
+    float targetCasterSafeDist = fetchCasterSafeDist(ivec2(floor(worldXZ)), mapSize);
     if (targetCasterSafeDist > castLen * (1.0 - selfHeight) + 0.25) {
         return 1.0;
     }
@@ -285,217 +284,145 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     return mix(indoorBase, entranceLight, spill);
 }
 
-// Exact 2D grid DDA raycast from origin to target with distance-field empty-space pre-skip.
-// Skips testing both origin cell and target cell so walls facing a light stay illuminated while blocking behind them.
-float traceShadowRay(vec2 origin, vec2 target, ivec2 targetCell, ivec2 mapSize) {
-    vec2 delta = target - origin;
-    float totalDist = length(delta);
-    if (totalDist > 1.5) {
-        vec2 dir = delta / totalDist;
-        float leap = 0.0;
-        for (int k = 0; k < 6; k++) {
-            float safe = fetchSafeDist(ivec2(floor(origin + dir * leap)), mapSize).r;
-            if (safe <= 0.75) {
-                break;
-            }
-            leap += safe;
-            if (leap >= totalDist) {
-                return 1.0;
-            }
-        }
-        origin += dir * leap;
-        delta = target - origin;
-    }
-
-    ivec2 cell = ivec2(floor(origin));
-    if (cell == targetCell) {
-        return 1.0;
-    }
-
-    ivec2 stepDir = ivec2(delta.x >= 0.0 ? 1 : -1, delta.y >= 0.0 ? 1 : -1);
-
-    vec2 tDelta = vec2(
-        abs(delta.x) > 1e-5 ? abs(1.0 / delta.x) : 1e30,
-        abs(delta.y) > 1e-5 ? abs(1.0 / delta.y) : 1e30
-    );
-
-    vec2 nextBoundary = vec2(
-        stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
-        stepDir.y > 0 ? float(cell.y + 1) : float(cell.y)
-    );
-
-    vec2 tMax = vec2(
-        abs(delta.x) > 1e-5 ? (nextBoundary.x - origin.x) / delta.x : 1e30,
-        abs(delta.y) > 1e-5 ? (nextBoundary.y - origin.y) / delta.y : 1e30
-    );
-
-    for (int i = 0; i < 96; i++) {
-        if (min(tMax.x, tMax.y) >= 1.0) {
-            return 1.0;
-        }
-
-        if (tMax.x < tMax.y) {
-            tMax.x += tDelta.x;
-            cell.x += stepDir.x;
-        } else {
-            tMax.y += tDelta.y;
-            cell.y += stepDir.y;
-        }
-
-        if (cell == targetCell) {
-            return 1.0;
-        }
-
-        if (fetchCell(cell, mapSize).g > 0.5) {
-            return 0.0;
-        }
-    }
-
-    return 1.0;
-}
-
-float traceSoftShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, ivec2 mapSize, float softness, float lightSafeDist) {
-    ivec2 lightCell = ivec2(floor(lightPos));
-    if (lightCell == targetCell) {
-        return 1.0;
-    }
-
-    if (softness <= 0.001) {
-        return traceShadowRay(lightPos, targetPos, targetCell, mapSize);
-    }
-
-    vec2 toTarget = targetPos - lightPos;
-    float len = length(toTarget);
-    if (len <= 0.001) {
-        return 1.0;
-    }
-
-    vec2 perp = vec2(-toTarget.y, toTarget.x) / len;
-    float bulbRadius = softness * 0.42;
-
-    vec2 oNeg = lightPos - perp * bulbRadius;
-    if (fetchCell(ivec2(floor(oNeg)), mapSize).g > 0.5) oNeg = lightPos;
-    float vNeg = traceShadowRay(oNeg, targetPos, targetCell, mapSize);
-
-    vec2 oPos = lightPos + perp * bulbRadius;
-    if (fetchCell(ivec2(floor(oPos)), mapSize).g > 0.5) oPos = lightPos;
-    float vPos = traceShadowRay(oPos, targetPos, targetCell, mapSize);
-
-    // Fast path: skip intermediate rays when outer penumbra bounds agree
-    float vMid;
-    if (vNeg == vPos) {
-        if (lightSafeDist > 0.5) {
-            return vNeg;
-        }
-
-        vMid = traceShadowRay(lightPos, targetPos, targetCell, mapSize);
-        if (vMid == vNeg) {
-            return vNeg;
-        }
-    } else {
-        vMid = traceShadowRay(lightPos, targetPos, targetCell, mapSize);
-    }
-
-    vec2 oNegHalf = lightPos - perp * (0.5 * bulbRadius);
-    if (fetchCell(ivec2(floor(oNegHalf)), mapSize).g > 0.5) oNegHalf = lightPos;
-    vec2 oPosHalf = lightPos + perp * (0.5 * bulbRadius);
-    if (fetchCell(ivec2(floor(oPosHalf)), mapSize).g > 0.5) oPosHalf = lightPos;
-
-    return vNeg * 0.15
-         + traceShadowRay(oNegHalf, targetPos, targetCell, mapSize) * 0.22
-         + vMid * 0.26
-         + traceShadowRay(oPosHalf, targetPos, targetCell, mapSize) * 0.22
-         + vPos * 0.15;
-}
-
-float computeLightShadow(vec2 lightPos, vec2 targetPos, ivec2 targetCell, bool targetIsWall, ivec2 mapSize, float softness, float lightSafeDist) {
-    if (!targetIsWall) {
-        return traceSoftShadow(lightPos, targetPos, targetCell, mapSize, softness, lightSafeDist);
-    }
-
-    // For light-blocking wall/door tiles, test visibility at the exposed face(s) facing the light
-    // so neighboring wall tiles along a straight wall never self-shadow each other.
-    int sx = lightPos.x < float(targetCell.x) + 0.5 ? -1 : 1;
-    int sz = lightPos.y < float(targetCell.y) + 0.5 ? -1 : 1;
-
-    bool openX = fetchCell(targetCell + ivec2(sx, 0), mapSize).g < 0.5;
-    bool openZ = fetchCell(targetCell + ivec2(0, sz), mapSize).g < 0.5;
-
-    float vis = 0.0;
-    if (openX) {
-        vec2 facePos = vec2(
-            sx > 0 ? float(targetCell.x) + 1.01 : float(targetCell.x) - 0.01,
-            clamp(targetPos.y, float(targetCell.y) + 0.02, float(targetCell.y) + 0.98)
-        );
-        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness, lightSafeDist));
-    }
-
-    if (openZ) {
-        vec2 facePos = vec2(
-            clamp(targetPos.x, float(targetCell.x) + 0.02, float(targetCell.x) + 0.98),
-            sz > 0 ? float(targetCell.y) + 1.01 : float(targetCell.y) - 0.01
-        );
-        vis = max(vis, traceSoftShadow(lightPos, facePos, ivec2(floor(facePos)), mapSize, softness, lightSafeDist));
-    }
-
-    if (!openX && !openZ && fetchCell(targetCell + ivec2(sx, sz), mapSize).g < 0.5) {
-        vec2 cornerPos = vec2(
-            sx > 0 ? float(targetCell.x) + 1.01 : float(targetCell.x) - 0.01,
-            sz > 0 ? float(targetCell.y) + 1.01 : float(targetCell.y) - 0.01
-        );
-        vis = traceSoftShadow(lightPos, cornerPos, ivec2(floor(cornerPos)), mapSize, softness, lightSafeDist);
-    }
-
-    return vis;
-}
-
-vec3 computePointLights(vec2 worldXZ, ivec2 mapSize) {
-    int count = int(u._RimLightPoint.x + 0.5);
-    if (count <= 0 || u._RimLightPoint.y <= 0.001) {
+vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
+    if (u._RimLightPoint.y <= 0.001) {
         return vec3(0.0);
     }
 
-    float intensity = u._RimLightPoint.y;
-    float radiusScale = u._RimLightPoint.z;
-    float shadowSoftness = u._RimLightPoint.w;
-    bool castShadows = shadowSoftness >= 0.0;
-    ivec2 targetCell = ivec2(floor(worldXZ));
-    bool targetIsWall = fetchCell(targetCell, mapSize).g > 0.5;
-    float targetSafeDist = (castShadows && !targetIsWall) ? fetchSafeDist(targetCell, mapSize).r : 0.0;
-    float bulbRadius = castShadows ? shadowSoftness * 0.42 : 0.0;
+    vec2 giOrigin = u._RimLightGIBounds.xy;
+    float invSpan = u._RimLightGIBounds.z;
+    float probeWorld = 1.0 / (256.0 * invSpan);
+    float margin = min(probeWorld * 0.75, 0.45);
 
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < count; i++) {
-        vec4 posRad = texelFetch(_RimLightLights, ivec2(0, i), 0);
-        float radius = posRad.z * radiusScale;
-        vec2 diff = worldXZ - posRad.xy;
-        float distSq = dot(diff, diff);
-        if (distSq >= radius * radius) {
-            continue;
+    ivec2 cell = ivec2(floor(worldXZ));
+    float blockG = fetchCell(cell, mapSize).g;
+    bool isWall = blockG > 0.5;
+    bool isClosedDoor = isWall && blockG < 0.85;
+    vec3 gi = vec3(0.0);
+
+    if (!isWall) {
+        // Keep floor samples clear of adjacent zeroed wall probes so wall edges never develop a dark rim
+        vec2 sampleXZ = worldXZ;
+        if (fetchCell(cell + ivec2(-1, 0), mapSize).g > 0.5) sampleXZ.x = max(sampleXZ.x, float(cell.x) + margin);
+        if (fetchCell(cell + ivec2(1, 0), mapSize).g > 0.5)  sampleXZ.x = min(sampleXZ.x, float(cell.x + 1) - margin);
+        if (fetchCell(cell + ivec2(0, -1), mapSize).g > 0.5) sampleXZ.y = max(sampleXZ.y, float(cell.y) + margin);
+        if (fetchCell(cell + ivec2(0, 1), mapSize).g > 0.5)  sampleXZ.y = min(sampleXZ.y, float(cell.y + 1) - margin);
+
+        vec2 uv = (sampleXZ - giOrigin) * invSpan;
+        if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+            gi = textureLod(_RimLightGI, uv, 0.0).rgb;
+        }
+    } else if (isClosedDoor) {
+        // Closed doors are thin panels rather than thick roofed wall caps: keep the entire door softly readable
+        // across both sides with a natural gradient toward the lit room, while still blocking 100% of light behind it.
+        vec2 uLocal = fract(worldXZ);
+        bool openS = fetchCell(cell + ivec2(0, -1), mapSize).g < 0.5;
+        bool openN = fetchCell(cell + ivec2(0, 1), mapSize).g < 0.5;
+        bool openW = fetchCell(cell + ivec2(-1, 0), mapSize).g < 0.5;
+        bool openE = fetchCell(cell + ivec2(1, 0), mapSize).g < 0.5;
+
+        vec3 giS = vec3(0.0);
+        vec3 giN = vec3(0.0);
+        vec3 giW = vec3(0.0);
+        vec3 giE = vec3(0.0);
+
+        if (openS) {
+            vec2 uv = (vec2(worldXZ.x, float(cell.y) - margin) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) giS = textureLod(_RimLightGI, uv, 0.0).rgb;
+        }
+        if (openN) {
+            vec2 uv = (vec2(worldXZ.x, float(cell.y + 1) + margin) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) giN = textureLod(_RimLightGI, uv, 0.0).rgb;
+        }
+        if (openW) {
+            vec2 uv = (vec2(float(cell.x) - margin, worldXZ.y) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) giW = textureLod(_RimLightGI, uv, 0.0).rgb;
+        }
+        if (openE) {
+            vec2 uv = (vec2(float(cell.x + 1) + margin, worldXZ.y) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) giE = textureLod(_RimLightGI, uv, 0.0).rgb;
         }
 
-        float dist = sqrt(distSq);
-        float t = dist / radius;
-        float phys = 1.0 / (1.0 + distSq * 0.08);
-        float atten = mix(1.0 - t, phys, 0.35) * (1.0 - smoothstep(0.70, 1.0, t));
-        if (atten <= 0.0005) {
-            continue;
+        if (openN || openS) {
+            vec3 vert = mix(giS, giN, uLocal.y) * 0.55 + max(giN, giS) * 0.45;
+            gi = max(gi, vert);
+        }
+        if (openE || openW) {
+            vec3 horiz = mix(giW, giE, uLocal.x) * 0.55 + max(giE, giW) * 0.45;
+            gi = max(gi, horiz);
+        }
+    } else {
+        // Illuminate only the wall faces/inner corners actually facing lit open air,
+        // keeping the wall top cap and opposite unlit face dark for crisp 3D thickness and zero bleed.
+        vec2 uLocal = fract(worldXZ);
+        vec3 sum = vec3(0.0);
+        float wSum = 0.0;
+
+        float wS = smoothstep(0.55, 0.0, uLocal.y);
+        float wN = smoothstep(0.45, 1.0, uLocal.y);
+        float wW = smoothstep(0.55, 0.0, uLocal.x);
+        float wE = smoothstep(0.45, 1.0, uLocal.x);
+
+        bool openS = fetchCell(cell + ivec2(0, -1), mapSize).g < 0.5;
+        bool openN = fetchCell(cell + ivec2(0, 1), mapSize).g < 0.5;
+        bool openW = fetchCell(cell + ivec2(-1, 0), mapSize).g < 0.5;
+        bool openE = fetchCell(cell + ivec2(1, 0), mapSize).g < 0.5;
+
+        if (wS > 0.001 && openS) {
+            vec2 uv = (vec2(worldXZ.x, float(cell.y) - margin) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+                sum += textureLod(_RimLightGI, uv, 0.0).rgb * wS;
+                wSum += wS;
+            }
+        }
+        if (wN > 0.001 && openN) {
+            vec2 uv = (vec2(worldXZ.x, float(cell.y + 1) + margin) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+                sum += textureLod(_RimLightGI, uv, 0.0).rgb * wN;
+                wSum += wN;
+            }
+        }
+        if (wW > 0.001 && openW) {
+            vec2 uv = (vec2(float(cell.x) - margin, worldXZ.y) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+                sum += textureLod(_RimLightGI, uv, 0.0).rgb * wW;
+                wSum += wW;
+            }
+        }
+        if (wE > 0.001 && openE) {
+            vec2 uv = (vec2(float(cell.x + 1) + margin, worldXZ.y) - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+                sum += textureLod(_RimLightGI, uv, 0.0).rgb * wE;
+                wSum += wE;
+            }
         }
 
-        float shadow = 1.0;
-        if (castShadows && (targetIsWall || posRad.w + targetSafeDist <= dist + bulbRadius)) {
-            shadow = computeLightShadow(posRad.xy, worldXZ, targetCell, targetIsWall, mapSize, shadowSoftness, posRad.w);
+        // Diagonal inner room corners ONLY when both adjacent cardinal neighbors are solid walls
+        // (prevents double-counting the same open room along straight wall tile seams).
+        int dx = uLocal.x < 0.5 ? -1 : 1;
+        int dy = uLocal.y < 0.5 ? -1 : 1;
+        bool openH = dx < 0 ? openW : openE;
+        bool openV = dy < 0 ? openS : openN;
+        float wDiag = (dx < 0 ? wW : wE) * (dy < 0 ? wS : wN);
+        if (!openH && !openV && wDiag > 0.001 && fetchCell(cell + ivec2(dx, dy), mapSize).g < 0.5) {
+            vec2 cornerPos = vec2(
+                dx > 0 ? float(cell.x + 1) + margin : float(cell.x) - margin,
+                dy > 0 ? float(cell.y + 1) + margin : float(cell.y) - margin
+            );
+            vec2 uv = (cornerPos - giOrigin) * invSpan;
+            if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+                sum += textureLod(_RimLightGI, uv, 0.0).rgb * wDiag;
+                wSum += wDiag;
+            }
         }
 
-        if (shadow <= 0.0005) {
-            continue;
-        }
-
-        vec3 color = texelFetch(_RimLightLights, ivec2(1, i), 0).rgb;
-        sum += color * (atten * shadow * intensity);
+        gi = sum / max(wSum, 1.0);
     }
 
-    return sum;
+    vec3 scaled = max(gi, vec3(0.0)) * u._RimLightPoint.y;
+    // Hue-preserving soft shoulder: keeps torch cores warm/saturated while lifting mid-range doorway beams
+    float peak = max(scaled.r, max(scaled.g, scaled.b));
+    return scaled * (1.25 / (1.0 + 0.48 * peak));
 }
 
 void main() {
@@ -527,8 +454,10 @@ void main() {
         totalLinear += pow(skySrgb, vec3(2.2));
     }
 
-    // Add Map Point Lights + Real-Time 2D Wall & Door Shadows (Step 3 + Step 4)
-    totalLinear += computePointLights(vWorldPos.xz, mapSize);
+    // Add Map Point Lights via Radiance Cascades 2D GI
+    if (u._RimLightGIBounds.w > 0.5) {
+        totalLinear += sampleRadianceGI(vWorldPos.xz, mapSize);
+    }
 
     // Convert linear radiance back to sRGB multiplier for LightOverlay (blend is 2 * dst * src)
     vec3 totalLight = pow(max(totalLinear, vec3(0.0)), vec3(1.0 / 2.2));
