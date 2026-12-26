@@ -110,7 +110,7 @@ internal sealed class RimLightSettingsView {
         BeginIndent(list);
         DrawSlider(list, "RimLight_BloomIntensity", ref settings.BloomIntensity, 0f, 2.0f);
         DrawSlider(list, "RimLight_BloomThreshold", ref settings.BloomThreshold, 0.05f, 1.20f);
-        DrawSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.5f, 4.0f);
+        DrawSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.30f, 2.50f);
         EndIndent(list);
     }
 

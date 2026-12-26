@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using Brutal.VulkanApi;
+using RimWorld.Planet;
 using RimWorldWaylith.Rendering;
+using Verse;
 using Waylith.Graphics;
 using Waylith.Rendering;
 using Waylith.Rendering.PostFx;
@@ -8,6 +10,8 @@ using Waylith.Rendering.PostFx;
 namespace RimLight.Rendering;
 
 internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
+    private const int MipCount = 7;
+
     private sealed record FrameSnapshot(
         float BloomIntensity,
         float BloomThreshold,
@@ -16,14 +20,37 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         float TonemapEnabled,
         float Warmth,
         float Vignette,
-        float VanillaSaturation);
+        float VanillaSaturation,
+        GpuTextureAllocation? EmissiveGrid,
+        float CamCenterX,
+        float CamCenterZ,
+        float CamHalfHeight,
+        float MapWidth,
+        float MapHeight,
+        float PointIntensity);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Vec4Push {
-        public float X;
-        public float Y;
-        public float Z;
-        public float W;
+    private struct ExtractPush {
+        public float Threshold;
+        public float SoftKnee;
+        public float BloomEnabled;
+        public float UseEmissive;
+        public float CamMinX;
+        public float CamMaxZ;
+        public float CamSizeX;
+        public float CamSizeZ;
+        public float MapWidth;
+        public float MapHeight;
+        public float PointIntensity;
+        public float Pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UpsamplePush {
+        public float TentRadius;
+        public float Scatter;
+        public float Pad0;
+        public float Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -42,11 +69,11 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
     private readonly CompositePass _vanillaComposite;
     private readonly IRenderPass[] _passes;
 
-    private RenderTexture[] _bloomA = [];
-    private RenderTexture[] _bloomB = [];
+    private RenderTexture[,] _downMips = new RenderTexture[0, 0];
+    private RenderTexture[,] _upMips = new RenderTexture[0, 0];
     private bool[] _bloomLayoutReady = [];
-    private int _bloomWidth;
-    private int _bloomHeight;
+    private int _bloomBaseWidth;
+    private int _bloomBaseHeight;
     private bool _bloomExtractedThisFrame;
     private bool _disposed;
 
@@ -65,8 +92,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
         _passes = [
             new BloomExtractPass(this),
-            new BloomBlurPass(this, "RimLightBloomBlurH", horizontal: true),
-            new BloomBlurPass(this, "RimLightBloomBlurV", horizontal: false),
+            new BloomDownsamplePass(this),
+            new BloomUpsamplePass(this),
             new CompositeGradePass(this)
         ];
     }
@@ -77,6 +104,32 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         }
 
         var s = RimLightMod.Settings;
+        GpuTextureAllocation? emissiveGrid = null;
+        var camCenterX = 0f;
+        var camCenterZ = 0f;
+        var camHalfHeight = 0f;
+        var mapWidth = 0f;
+        var mapHeight = 0f;
+
+        if (s.BloomEnabled &&
+            s.LightingEnabled &&
+            s.PointLightsEnabled &&
+            Current.ProgramState == ProgramState.Playing &&
+            WorldRendererUtility.DrawingMap) {
+            var map = Find.CurrentMap;
+            var cam = Find.Camera;
+            var comp = map?.GetComponent<RimLightMapComponent>();
+            if (map != null && cam != null && comp != null && comp.EmissiveGridTexture?.GpuResource is { } gpu) {
+                emissiveGrid = gpu;
+                var pos = cam.transform.position;
+                camCenterX = pos.x;
+                camCenterZ = pos.z;
+                camHalfHeight = cam.orthographicSize;
+                mapWidth = map.Size.x;
+                mapHeight = map.Size.z;
+            }
+        }
+
         return new FrameSnapshot(
             BloomIntensity: s.BloomEnabled ? s.BloomIntensity : 0f,
             BloomThreshold: s.BloomThreshold,
@@ -85,7 +138,14 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             TonemapEnabled: s.TonemapEnabled ? 1f : 0f,
             Warmth: s.TonemapEnabled ? s.Warmth : 0f,
             Vignette: s.TonemapEnabled ? s.Vignette : 0f,
-            VanillaSaturation: _vanillaComposite.Saturation);
+            VanillaSaturation: _vanillaComposite.Saturation,
+            EmissiveGrid: emissiveGrid,
+            CamCenterX: camCenterX,
+            CamCenterZ: camCenterZ,
+            CamHalfHeight: camHalfHeight,
+            MapWidth: mapWidth,
+            MapHeight: mapHeight,
+            PointIntensity: s.PointLightIntensity);
     }
 
     public void OnRenderTargetRebuilt(IRenderTarget renderTarget) {
@@ -111,49 +171,58 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
     private void EnsureBloomTargets(in FrameContext ctx) {
         var framesInFlight = Math.Max(1, ctx.RenderContext.FramesInFlight);
-        var targetW = Math.Max(1, ctx.Extent.Width / 2);
-        var targetH = Math.Max(1, ctx.Extent.Height / 2);
+        var baseW = Math.Max(1, ctx.Extent.Width / 2);
+        var baseH = Math.Max(1, ctx.Extent.Height / 2);
 
-        if (_bloomA.Length == framesInFlight && _bloomWidth == targetW && _bloomHeight == targetH) {
+        if (_downMips.GetLength(0) == framesInFlight && _bloomBaseWidth == baseW && _bloomBaseHeight == baseH) {
             return;
         }
 
         DisposeBloomTargets();
-        _bloomWidth = targetW;
-        _bloomHeight = targetH;
-        _bloomA = new RenderTexture[framesInFlight];
-        _bloomB = new RenderTexture[framesInFlight];
+        _bloomBaseWidth = baseW;
+        _bloomBaseHeight = baseH;
+        _downMips = new RenderTexture[framesInFlight, MipCount];
+        _upMips = new RenderTexture[framesInFlight, MipCount - 1];
         _bloomLayoutReady = new bool[framesInFlight];
 
-        for (var i = 0; i < framesInFlight; i++) {
-            _bloomA[i] = new RenderTexture(
-                targetW,
-                targetH,
-                VkFormat.R16G16B16A16SFloat,
-                name: $"RimLightBloomA_{i}");
+        for (var f = 0; f < framesInFlight; f++) {
+            var w = baseW;
+            var h = baseH;
+            for (var m = 0; m < MipCount; m++) {
+                _downMips[f, m] = new RenderTexture(
+                    w,
+                    h,
+                    VkFormat.R16G16B16A16SFloat,
+                    name: $"RimLightBloomDown_{f}_{m}");
 
-            _bloomB[i] = new RenderTexture(
-                targetW,
-                targetH,
-                VkFormat.R16G16B16A16SFloat,
-                name: $"RimLightBloomB_{i}");
+                if (m < MipCount - 1) {
+                    _upMips[f, m] = new RenderTexture(
+                        w,
+                        h,
+                        VkFormat.R16G16B16A16SFloat,
+                        name: $"RimLightBloomUp_{f}_{m}");
+                }
+
+                w = Math.Max(1, w / 2);
+                h = Math.Max(1, h / 2);
+            }
         }
     }
 
     private void DisposeBloomTargets() {
-        foreach (var rt in _bloomA) {
+        foreach (var rt in _downMips) {
             rt.Dispose();
         }
 
-        foreach (var rt in _bloomB) {
+        foreach (var rt in _upMips) {
             rt.Dispose();
         }
 
-        _bloomA = [];
-        _bloomB = [];
+        _downMips = new RenderTexture[0, 0];
+        _upMips = new RenderTexture[0, 0];
         _bloomLayoutReady = [];
-        _bloomWidth = 0;
-        _bloomHeight = 0;
+        _bloomBaseWidth = 0;
+        _bloomBaseHeight = 0;
         _bloomExtractedThisFrame = false;
     }
 
@@ -161,9 +230,9 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         : PostEffectPass(
             "RimLightBloomExtract",
             "RimLightBloomExtract.frag.glsl",
-            [0],
+            [0, 1],
             BlendState.Opaque,
-            pushConstantSize: Marshal.SizeOf<Vec4Push>()) {
+            pushConstantSize: Marshal.SizeOf<ExtractPush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             owner._bloomExtractedThisFrame = false;
             if (featurePayload is not FrameSnapshot snapshot) {
@@ -183,47 +252,98 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return;
             }
 
+            var useEmissive = bloomEnabled && snapshot.EmissiveGrid != null && snapshot.CamHalfHeight > 0.01f;
+            var aspect = (float)ctx.Extent.Width / Math.Max(1, ctx.Extent.Height);
+            var halfW = snapshot.CamHalfHeight * aspect;
+
             SetInput(0, scene.Color, owner._vanillaComposite.Sampler);
-            var push = new Vec4Push {
-                X = snapshot.BloomThreshold,
-                Y = Math.Min(snapshot.BloomThreshold * 0.5f, 0.25f),
-                Z = bloomEnabled ? 1f : 0f,
-                W = 0f
+            SetInput(1, useEmissive ? snapshot.EmissiveGrid! : scene.Color, owner._vanillaComposite.Sampler);
+
+            var push = new ExtractPush {
+                Threshold = snapshot.BloomThreshold,
+                SoftKnee = Math.Min(snapshot.BloomThreshold * 0.5f, 0.25f),
+                BloomEnabled = bloomEnabled ? 1f : 0f,
+                UseEmissive = useEmissive ? 1f : 0f,
+                CamMinX = snapshot.CamCenterX - halfW,
+                CamMaxZ = snapshot.CamCenterZ + snapshot.CamHalfHeight,
+                CamSizeX = halfW * 2f,
+                CamSizeZ = snapshot.CamHalfHeight * 2f,
+                MapWidth = snapshot.MapWidth,
+                MapHeight = snapshot.MapHeight,
+                PointIntensity = snapshot.PointIntensity
             };
             SetPushConstants(in push);
-            Output = owner._bloomA[frame];
+
+            // When Bloom is off on the initial frame, clear _upMips[frame, 0] directly so CompositeGradePass reads valid black.
+            Output = bloomEnabled ? owner._downMips[frame, 0] : owner._upMips[frame, 0];
             base.Record(in ctx, featurePayload);
-            owner._bloomLayoutReady[frame] = true;
+
+            if (!bloomEnabled) {
+                owner._bloomLayoutReady[frame] = true;
+            }
+
             owner._bloomExtractedThisFrame = bloomEnabled;
         }
     }
 
-    private sealed class BloomBlurPass(RimLightRenderFeature owner, string name, bool horizontal)
+    private sealed class BloomDownsamplePass(RimLightRenderFeature owner)
         : PostEffectPass(
-            name,
-            "RimLightBloomBlur.frag.glsl",
+            "RimLightBloomDown",
+            "RimLightBloomDown.frag.glsl",
             [0],
             BlendState.Opaque,
-            pushConstantSize: Marshal.SizeOf<Vec4Push>()) {
+            maxPassesPerFrame: MipCount - 1) {
+        public override void Record(in FrameContext ctx, object? featurePayload) {
+            if (!owner._bloomExtractedThisFrame) {
+                return;
+            }
+
+            var frame = ctx.SubmissionFrameIndex;
+            EnsureInitialized(in ctx, owner._downMips[frame, 0].ColorFormat);
+            BeginFrame(frame);
+
+            for (var m = 1; m < MipCount; m++) {
+                SetInput(0, owner._downMips[frame, m - 1]);
+                RecordPass(ctx.CommandBuffer, frame, owner._downMips[frame, m]);
+            }
+        }
+    }
+
+    private sealed class BloomUpsamplePass(RimLightRenderFeature owner)
+        : PostEffectPass(
+            "RimLightBloomUp",
+            "RimLightBloomUp.frag.glsl",
+            [0, 1],
+            BlendState.Opaque,
+            pushConstantSize: Marshal.SizeOf<UpsamplePush>(),
+            maxPassesPerFrame: MipCount - 1) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             if (!owner._bloomExtractedThisFrame || featurePayload is not FrameSnapshot snapshot) {
                 return;
             }
 
             var frame = ctx.SubmissionFrameIndex;
-            var src = horizontal ? owner._bloomA[frame] : owner._bloomB[frame];
-            var dst = horizontal ? owner._bloomB[frame] : owner._bloomA[frame];
+            EnsureInitialized(in ctx, owner._upMips[frame, 0].ColorFormat);
+            BeginFrame(frame);
 
-            SetInput(0, src);
-            var push = new Vec4Push {
-                X = horizontal ? 1f : 0f,
-                Y = horizontal ? 0f : 1f,
-                Z = snapshot.BloomRadius,
-                W = 0f
-            };
-            SetPushConstants(in push);
-            Output = dst;
-            base.Record(in ctx, featurePayload);
+            var tentRadius = Math.Clamp(0.85f + snapshot.BloomRadius * 0.65f, 0.50f, 3.00f);
+            var broadScatter = Math.Clamp(0.58f + snapshot.BloomRadius * 0.16f, 0.45f, 0.90f);
+
+            for (var m = MipCount - 2; m >= 0; m--) {
+                var lowSrc = m == MipCount - 2 ? owner._downMips[frame, MipCount - 1] : owner._upMips[frame, m + 1];
+                // Keep m = 0, 1 as pure tent upsamples (scatter = 1.0) so bloom is composed strictly of broad
+                // optical veiling glare (mips 2..6) rather than a dense unblurred dot stamped on the tile center.
+                var push = new UpsamplePush {
+                    TentRadius = tentRadius,
+                    Scatter = m <= 1 ? 1.0f : broadScatter
+                };
+                SetPushConstants(in push);
+                SetInput(0, lowSrc);
+                SetInput(1, owner._downMips[frame, m]);
+                RecordPass(ctx.CommandBuffer, frame, owner._upMips[frame, m]);
+            }
+
+            owner._bloomLayoutReady[frame] = true;
         }
     }
 
@@ -250,7 +370,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             }
 
             SetInput(0, scene.Color, owner._vanillaComposite.Sampler);
-            SetInput(1, owner._bloomA[frame]);
+            SetInput(1, owner._upMips[frame, 0]);
 
             var push = new CompositePush {
                 BloomIntensity = snapshot.BloomIntensity,

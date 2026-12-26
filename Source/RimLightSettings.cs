@@ -23,8 +23,8 @@ public sealed class RimLightSettings : ModSettings {
 
     private const bool DefaultBloomEnabled = true;
     private const float DefaultBloomIntensity = 0.65f;
-    private const float DefaultBloomThreshold = 0.55f;
-    private const float DefaultBloomRadius = 1.8f;
+    private const float DefaultBloomThreshold = 0.85f;
+    private const float DefaultBloomRadius = 1.00f;
 
     private const bool DefaultTonemapEnabled = true;
     private const float DefaultExposure = 1.10f;
