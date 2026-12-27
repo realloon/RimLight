@@ -18,6 +18,7 @@
   <RimLight_PointLightIntensity>强度：{VALUE}</RimLight_PointLightIntensity>
   <RimLight_PointLightRadiusScale>范围倍率：{VALUE}</RimLight_PointLightRadiusScale>
   <RimLight_IndirectBounce>间接光反弹：{VALUE}</RimLight_IndirectBounce>
+  <RimLight_ProjectileLightsEnabled>动态弹丸光照</RimLight_ProjectileLightsEnabled>
 
   <RimLight_Section_Bloom>泛光</RimLight_Section_Bloom>
   <RimLight_BloomEnabled>启用泛光</RimLight_BloomEnabled>

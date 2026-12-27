@@ -93,6 +93,7 @@ internal sealed class RimLightSettingsView {
             DrawSlider(list, "RimLight_PointLightIntensity", ref settings.PointLightIntensity, 0f, 2.5f);
             DrawSlider(list, "RimLight_PointLightRadiusScale", ref settings.PointLightRadiusScale, 0.5f, 2.0f);
             DrawSlider(list, "RimLight_IndirectBounce", ref settings.IndirectBounce, 0f, 0.75f);
+            list.CheckboxLabeled("RimLight_ProjectileLightsEnabled".Translate(), ref settings.ProjectileLightsEnabled);
             EndIndent(list);
         }
 
