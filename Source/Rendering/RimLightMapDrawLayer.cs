@@ -1,4 +1,3 @@
-using RimWorld;
 using Verse;
 
 namespace RimLight.Rendering;
@@ -10,7 +9,9 @@ public sealed class RimLightMapDrawLayer : MapDrawLayer {
 
     public RimLightMapDrawLayer(Map map) : base(map) {
         _component = map.GetComponent<RimLightMapComponent>();
-        relevantChangeTypes = (ulong)MapMeshFlagDefOf.Roofs | (ulong)MapMeshFlagDefOf.Buildings;
+        // MapDrawer.MapMeshDrawerUpdate_First never clears globalDirtyFlags in RimWorld 1.7, so subscribing via
+        // relevantChangeTypes would trigger Regenerate() every single frame. Geometry updates are driven by MapEvents.
+        relevantChangeTypes = 0UL;
     }
 
     public override void Regenerate() {

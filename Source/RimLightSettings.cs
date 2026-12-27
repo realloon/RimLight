@@ -20,6 +20,7 @@ public sealed class RimLightSettings : ModSettings {
     private const float DefaultPointLightIntensity = 1.25f;
     private const float DefaultPointLightRadiusScale = 1.00f;
     private const float DefaultIndirectBounce = 0.35f;
+    private const bool DefaultProjectileLightsEnabled = true;
 
     private const bool DefaultBloomEnabled = true;
     private const float DefaultBloomIntensity = 0.65f;
@@ -48,6 +49,7 @@ public sealed class RimLightSettings : ModSettings {
     public float PointLightIntensity = DefaultPointLightIntensity;
     public float PointLightRadiusScale = DefaultPointLightRadiusScale;
     public float IndirectBounce = DefaultIndirectBounce;
+    public bool ProjectileLightsEnabled = DefaultProjectileLightsEnabled;
 
     public bool BloomEnabled = DefaultBloomEnabled;
     public float BloomIntensity = DefaultBloomIntensity;
@@ -77,6 +79,7 @@ public sealed class RimLightSettings : ModSettings {
         PointLightIntensity = DefaultPointLightIntensity;
         PointLightRadiusScale = DefaultPointLightRadiusScale;
         IndirectBounce = DefaultIndirectBounce;
+        ProjectileLightsEnabled = DefaultProjectileLightsEnabled;
 
         BloomEnabled = DefaultBloomEnabled;
         BloomIntensity = DefaultBloomIntensity;
@@ -107,6 +110,8 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref PointLightIntensity, nameof(PointLightIntensity), DefaultPointLightIntensity);
         Scribe_Values.Look(ref PointLightRadiusScale, nameof(PointLightRadiusScale), DefaultPointLightRadiusScale);
         Scribe_Values.Look(ref IndirectBounce, nameof(IndirectBounce), DefaultIndirectBounce);
+        Scribe_Values.Look(ref ProjectileLightsEnabled, nameof(ProjectileLightsEnabled),
+            DefaultProjectileLightsEnabled);
 
         Scribe_Values.Look(ref BloomEnabled, nameof(BloomEnabled), DefaultBloomEnabled);
         Scribe_Values.Look(ref BloomIntensity, nameof(BloomIntensity), DefaultBloomIntensity);

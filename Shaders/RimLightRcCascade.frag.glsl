@@ -3,128 +3,122 @@
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 
+// Scene texture (512x256 / 512x512 / 256x512): rgb = unified static + dynamic HDR emission, a = solid wall opacity (0 or 1)
 layout(set = 0, binding = 0) uniform sampler2D _SceneTex;
-layout(set = 0, binding = 1) uniform sampler2D _DistGrid;
+// 1/4-res GPU JFA Euclidean SDF: r = safe distance (in scene texels) to nearest wall or emitter
+layout(set = 0, binding = 1) uniform sampler2D _SceneSdf;
+// Upper cascade (c + 1) radiance + transmittance
 layout(set = 0, binding = 2) uniform sampler2D _ParentCascade;
+// Previous frame's self-describing resolved GI texture (giW x (giH + 1), row giH stores vec4(originXZ, spanXZ))
 layout(set = 0, binding = 3) uniform sampler2D _PrevGI;
 
 layout(push_constant) uniform Push {
-    vec4 current;  // xy = originXZ, z = spanTiles, w = cascadeIndex
-    vec4 prevWin;  // xy = prevOriginXZ, z = invPrevSpan, w = bounceStrength
-    vec4 params;   // x = sigmaDecay, y = mapWidth, z = mapHeight, w = isTopCascade
+    vec4 current; // xy = originXZ, zw = spanTilesXZ
+    vec4 params;  // x = sigmaDecay, y = isTopCascade (0 or 1), z = bounceStrength, w = cascadeIndex
 } pc;
 
-const int CASCADE_SIZE = 512;
-const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 
-float fetchStopSafeDist(ivec2 cell, ivec2 mapSize) {
-    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
-        return 63.75;
-    }
-    return texelFetch(_DistGrid, cell, 0).g * 63.75;
-}
-
-vec4 fetchSceneWorld(vec2 worldXZ, vec2 originXZ, float invSpan) {
-    vec2 uv = (worldXZ - originXZ) * invSpan;
+vec4 fetchSceneWorld(vec2 worldPos, vec2 originXZ, vec2 invSpan, ivec2 cascadeSize) {
+    vec2 uv = (worldPos - originXZ) * invSpan;
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) {
         return vec4(0.0);
     }
-    ivec2 coord = clamp(ivec2(uv * float(CASCADE_SIZE)), ivec2(0), ivec2(CASCADE_SIZE - 1));
-    return texelFetch(_SceneTex, coord, 0);
+    ivec2 p = clamp(ivec2(uv * vec2(cascadeSize)), ivec2(0), cascadeSize - 1);
+    return texelFetch(_SceneTex, p, 0);
 }
 
-// Marches an exact segment [startWorld -> endWorld] using distance-field skipping over empty dark space
-// and fine texel steps near walls/lights. Returns RGB = accumulated radiance, A = remaining transmittance.
+// March ray segment [startWorld -> endWorld] through _SceneTex accelerated by the GPU Euclidean SDF.
+// Returns rgb = integrated radiance along segment (already attenuated from startWorld), a = transmittance across segment.
 vec4 traceInterval(
     vec2 startWorld,
     vec2 endWorld,
     vec2 originXZ,
-    float invSpan,
+    vec2 invSpan,
+    ivec2 cascadeSize,
+    ivec2 jfaSize,
+    float texelWorld,
     float fineStep,
     int maxSteps,
     float sigmaDecay,
     float bounceStrength,
-    ivec2 mapSize) {
+    vec4 prevMeta,
+    int prevGiH
+) {
     vec2 delta = endWorld - startWorld;
     float segLen = length(delta);
-    if (segLen <= 1e-5) {
+    if (segLen < 1e-4) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
     vec2 rayDir = delta / segLen;
     vec3 radiance = vec3(0.0);
-    float transmittance = 1.0;
     float t = 0.0;
     float lastAirT = 0.0;
+    float maxDist = 6.907755 / max(sigmaDecay, 1e-4); // exp(-6.907755) == 0.001
 
     for (int i = 0; i < maxSteps; i++) {
         if (t >= segLen) {
             break;
         }
-        if (transmittance < 0.001) {
-            transmittance = 0.0;
-            t = segLen;
-            break;
+        if (t >= maxDist) {
+            return vec4(radiance, 0.0);
         }
 
         vec2 pos = startWorld + rayDir * t;
         vec2 uv = (pos - originXZ) * invSpan;
         if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) {
-            transmittance *= exp(-sigmaDecay * (segLen - t));
             break;
         }
 
-        // Fast empty-space leap when strictly clear of both walls AND light emitters
-        float safe = fetchStopSafeDist(ivec2(floor(pos)), mapSize);
+        // Single Euclidean SDF leap over empty air
+        ivec2 jfaCoord = clamp(ivec2(uv * vec2(jfaSize)), ivec2(0), jfaSize - 1);
+        float safe = texelFetch(_SceneSdf, jfaCoord, 0).r * texelWorld;
         if (safe > fineStep * 1.5) {
             float leap = min(safe, segLen - t);
             lastAirT = t + max(leap - fineStep * 0.5, 0.0);
-            transmittance *= exp(-sigmaDecay * leap);
             t += leap;
             continue;
         }
 
         float stepLen = min(fineStep, segLen - t);
         vec2 samplePos = startWorld + rayDir * (t + stepLen * 0.5);
-        vec4 sc = fetchSceneWorld(samplePos, originXZ, invSpan);
+        vec4 sc = fetchSceneWorld(samplePos, originXZ, invSpan, cascadeSize);
 
         if (sc.a > 0.5) {
-            // Single-sided wall bounce: sample previous frame's GI on the facing open-air side of the wall
+            // Single-sided wall bounce: sample previous frame's self-describing GI on the facing open-air side
             // so indirect color bleeding never leaks across closed 1-tile walls.
-            if (bounceStrength > 0.001) {
+            if (bounceStrength > 0.001 && prevMeta.z >= 4.0 && prevMeta.w >= 4.0) {
                 vec2 airPos = startWorld + rayDir * max(lastAirT, 0.0);
-                vec2 prevUv = (airPos - pc.prevWin.xy) * pc.prevWin.z;
+                vec2 prevUv = (airPos - prevMeta.xy) / prevMeta.zw;
                 if (prevUv.x > 0.004 && prevUv.y > 0.004 && prevUv.x < 0.996 && prevUv.y < 0.996) {
-                    vec3 bounced = textureLod(_PrevGI, prevUv, 0.0).rgb * bounceStrength;
-                    radiance += transmittance * bounced;
+                    float pv = clamp(prevUv.y * float(prevGiH), 0.5, float(prevGiH) - 0.5) / float(prevGiH + 1);
+                    vec3 bounced = textureLod(_PrevGI, vec2(prevUv.x, pv), 0.0).rgb * bounceStrength;
+                    radiance += exp(-sigmaDecay * t) * bounced;
                 }
             }
-            transmittance = 0.0;
-            break;
+            return vec4(radiance, 0.0);
         }
 
         if (dot(sc.rgb, sc.rgb) > 1e-8) {
-            radiance += transmittance * sc.rgb * stepLen;
+            radiance += exp(-sigmaDecay * t) * sc.rgb * stepLen;
         }
 
         lastAirT = t + stepLen * 0.5;
-        transmittance *= exp(-sigmaDecay * stepLen);
         t += stepLen;
     }
 
-    if (t < segLen && transmittance > 0.0) {
-        transmittance *= exp(-sigmaDecay * (segLen - t));
-    }
-
-    return vec4(radiance, transmittance);
+    return vec4(radiance, exp(-sigmaDecay * segLen));
 }
 
 void main() {
-    int c = int(pc.current.w + 0.5);
+    ivec2 cascadeSize = textureSize(_SceneTex, 0);
+    ivec2 jfaSize = textureSize(_SceneSdf, 0);
+
+    int c = int(pc.params.w + 0.5);
     int dirSide = 1 << (c + 1);
     int numDirs = dirSide * dirSide;
-    int probeSide = CASCADE_SIZE >> (c + 1);
+    ivec2 probeSide = cascadeSize >> (c + 1);
 
     ivec2 pix = ivec2(gl_FragCoord.xy);
     ivec2 dirBlock = pix / probeSide;
@@ -132,15 +126,15 @@ void main() {
     int dirIdx = dirBlock.y * dirSide + dirBlock.x;
 
     vec2 originXZ = pc.current.xy;
-    float spanTiles = pc.current.z;
-    float invSpan = 1.0 / spanTiles;
-    float texelWorld = spanTiles / float(CASCADE_SIZE);
-    ivec2 mapSize = ivec2(pc.params.yz + 0.5);
+    vec2 spanTiles = pc.current.zw;
+    vec2 invSpan = 1.0 / spanTiles;
+    // Isotropic world texel size (spanTiles.x / cascadeSize.x == spanTiles.y / cascadeSize.y)
+    float texelWorld = spanTiles.x / float(cascadeSize.x);
 
-    vec2 probeWorld = originXZ + ((vec2(probeCoord) + 0.5) / float(probeSide)) * spanTiles;
+    vec2 probeWorld = originXZ + ((vec2(probeCoord) + 0.5) / vec2(probeSide)) * spanTiles;
 
     // Probes strictly inside solid walls carry no open-air radiance
-    if (fetchSceneWorld(probeWorld, originXZ, invSpan).a > 0.5) {
+    if (fetchSceneWorld(probeWorld, originXZ, invSpan, cascadeSize).a > 0.5) {
         outColor = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -148,23 +142,42 @@ void main() {
     float angle = (float(dirIdx) + 0.5) * (TWO_PI / float(numDirs));
     vec2 dir = vec2(cos(angle), sin(angle));
 
-    // Geometric 4^c interval scaling keeps solid-angle arc length constant across all cascades
-    float baseTiles = 2.0 * texelWorld;
+    // Geometric 4^c interval scaling across 5 cascades (c = 0..4) satisfies the RC Penumbra / Nyquist
+    // condition (ray spacing 2.09 * baseTiles < emitter FWHM) at every zoom tier, eliminating dark
+    // angular gaps inside light fans while reaching 42.6 / 63.9 / 85.2 / 109.1 tiles at major span 64..256.
+    float baseTiles = min(texelWorld, 0.32);
     float pow4c = exp2(2.0 * float(c));
     float tMin = (c == 0) ? 0.0 : baseTiles * (pow4c - 1.0) / 3.0;
     float tMax = baseTiles * (pow4c * 4.0 - 1.0) / 3.0;
 
-    // Distant cascades (c >= 3) floor fineStep at 0.25 tiles (well below both 1-tile walls and >= 0.56-tile
-    // emitter disks) and use unreachable per-cascade step bounds so corridor rays never truncate or bleed through walls.
-    float fineStep = (c >= 3) ? max(texelWorld * 1.5, 0.25) : texelWorld;
+    // Never exceed 0.45 tiles per step at any zoom level so rays can never jump over a 1-tile solid wall.
+    float fineStep = (c >= 3) ? clamp(texelWorld * 1.5, 0.25, 0.45) : min(texelWorld, 0.45);
     float sigma = pc.params.x;
-    float bounce = pc.prevWin.w;
+    float bounce = pc.params.z;
+
+    ivec2 prevTexSize = textureSize(_PrevGI, 0);
+    int prevGiH = prevTexSize.y - 1;
+    vec4 prevMeta = (bounce > 0.001 && prevGiH >= 16)
+        ? texelFetch(_PrevGI, ivec2(0, prevGiH), 0)
+        : vec4(0.0);
+
+    vec2 startPos = probeWorld + dir * tMin;
+    vec2 startUv = (startPos - originXZ) * invSpan;
+    float safe0 = (startUv.x >= 0.0 && startUv.y >= 0.0 && startUv.x < 1.0 && startUv.y < 1.0)
+        ? texelFetch(_SceneSdf, clamp(ivec2(startUv * vec2(jfaSize)), ivec2(0), jfaSize - 1), 0).r * texelWorld
+        : 0.0;
 
     // Top cascade: single interval march, no upper cascade to merge
-    if (pc.params.w > 0.5) {
-        vec2 startPos = probeWorld + dir * tMin;
+    if (pc.params.y > 0.5) {
+        float topLen = tMax - tMin;
+        if (topLen < safe0) {
+            outColor = vec4(0.0, 0.0, 0.0, exp(-sigma * topLen));
+            return;
+        }
         vec2 endPos = probeWorld + dir * tMax;
-        outColor = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, 384, sigma, bounce, mapSize);
+        outColor = traceInterval(
+            startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, texelWorld, fineStep, 224,
+            sigma, bounce, prevMeta, prevGiH);
         return;
     }
 
@@ -172,7 +185,7 @@ void main() {
     // Trace from probeWorld + dir * tMin directly to each of the 4 surrounding parent probes' upper interval start
     // (parentWorld_k + dir * tMax) so rays can never bridge across thin 1-tile walls.
     int parentDirSide = dirSide * 2;
-    int parentProbeSide = probeSide / 2;
+    ivec2 parentProbeSide = probeSide / 2;
 
     vec2 parentPos = (vec2(probeCoord) + 0.5) * 0.5 - 0.5;
     ivec2 pBase = ivec2(floor(parentPos));
@@ -193,15 +206,20 @@ void main() {
         childBlocks[j] = ivec2(childIdx % parentDirSide, childIdx / parentDirSide) * parentProbeSide;
     }
 
-    vec2 startPos = probeWorld + dir * tMin;
     vec4 accum = vec4(0.0);
 
     for (int k = 0; k < 4; k++) {
-        ivec2 pCoord = clamp(pBase + offsets[k], ivec2(0), ivec2(parentProbeSide - 1));
-        vec2 parentWorld = originXZ + ((vec2(pCoord) + 0.5) / float(parentProbeSide)) * spanTiles;
+        ivec2 pCoord = clamp(pBase + offsets[k], ivec2(0), parentProbeSide - 1);
+        vec2 parentWorld = originXZ + ((vec2(pCoord) + 0.5) / vec2(parentProbeSide)) * spanTiles;
         vec2 endPos = parentWorld + dir * tMax;
 
-        vec4 local = traceInterval(startPos, endPos, originXZ, invSpan, fineStep, 128, sigma, bounce, mapSize);
+        // If the Euclidean empty sphere at startPos covers the entire segment, skip ray marching analytically.
+        float segLen = length(endPos - startPos);
+        vec4 local = segLen < safe0
+            ? vec4(0.0, 0.0, 0.0, exp(-sigma * segLen))
+            : traceInterval(
+                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, texelWorld, fineStep, 96,
+                sigma, bounce, prevMeta, prevGiH);
 
         if (local.a > 0.001) {
             vec4 parentAvg = (

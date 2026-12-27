@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Patch>
+  <Operation Class="PatchOperationSequence">
+    <operations>
+      <!-- Charge -->
+      <li Class="PatchOperationAddModExtension">
+        <xpath>Defs/ThingDef[defName="Bullet_ChargeRifle" or defName="Bullet_ChargeBlasterHeavy"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(92, 219, 255)</color>
+            <intensity>0.60</intensity>
+          </li>
+        </value>
+      </li>
+
+      <!-- Heavy charge -->
+      <li Class="PatchOperationAddModExtension">
+        <xpath>Defs/ThingDef[defName="Bullet_ChargeLance"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(135, 238, 255)</color>
+            <intensity>0.95</intensity>
+          </li>
+        </value>
+      </li>
+
+      <!-- EMP -->
+      <li Class="PatchOperationAddModExtension">
+        <xpath>Defs/ThingDef[defName="Bullet_EMPLauncher"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(68, 150, 215)</color>
+            <intensity>0.55</intensity>
+          </li>
+        </value>
+      </li>
+
+      <!-- Flame & rockets -->
+      <li Class="PatchOperationAddModExtension">
+        <xpath>Defs/ThingDef[defName="Bullet_IncendiaryLauncher" or defName="Proj_GrenadeMolotov" or defName="Bullet_Rocket" or defName="Proj_Rocket" or defName="Proj_GrenadePhoenixFire" or defName="Proj_FireArrow"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(255, 182, 68)</color>
+            <intensity>0.65</intensity>
+          </li>
+        </value>
+      </li>
+
+      <!-- Heavy flame & plasma -->
+      <li Class="PatchOperationAddModExtension">
+        <xpath>Defs/ThingDef[defName="Bullet_InfernoCannon" or defName="Bullet_DoomsdayRocket" or defName="Bullet_HellsphereCannonGun" or defName="Bullet_Heatspike" or defName="Bullet_FleshmelterBolt"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(255, 136, 48)</color>
+            <intensity>1.00</intensity>
+          </li>
+        </value>
+      </li>
+
+      <!-- Flare -->
+      <li Class="PatchOperationAddModExtension" MayRequire="Ludeon.RimWorld.Anomaly">
+        <xpath>Defs/ThingDef[defName="Grenade_DisruptorFlare"]</xpath>
+        <value>
+          <li Class="RimLight.ProjectileLightExtension">
+            <color>(210, 235, 255)</color>
+            <intensity>0.85</intensity>
+          </li>
+        </value>
+      </li>
+    </operations>
+  </Operation>
+</Patch>

@@ -9,20 +9,19 @@ layout(set = 2, binding = 0) uniform MaterialUniforms {
     vec4 _Color;            // @color @default = vec4(1.0, 1.0, 1.0, 1.0) - vanilla sky color from SkyManager
     vec4 _RimLightLighting; // global: x = takeoverEnabled, y = skyEnabled, z = skyIntensity, w = nightDarkness
     vec4 _RimLightEnv;      // global: x = indoorAmbient, y = curSkyGlow, z = unused, w = unused
-    vec4 _RimLightPoint;    // global: x = pointEnabled, y = pointIntensity, z = radiusScale, w = unused
+    vec4 _RimLightPoint;    // global: x = pointEnabled, y = pointIntensity, z = radiusScale, w = hasActiveEmitters
     vec4 _RimLightSun;      // global: xy = castVec (world XZ), z = sunShadowsEnabled, w = effectiveShadowStrength
     vec4 _RimLightSunStyle; // global: x = shadowContrast, y = shadowSoftness, z = dawnDuskTint, w = celestialSunGlow
-    vec4 _RimLightGIBounds; // global: xy = giOriginXZ, z = invGiSpanTiles, w = giActive (0 or 1)
 } u;
 
 // R = skyOpen (or exterior wall top), G = blockLight (0 = open, 0.7 = closed door, 1.0 = solid wall/rock),
 // B = wall-aware soft sky spill, A = sunShadowHeight (0..1: roof = 1.0, walls/barricades = staticSunShadowHeight)
 layout(set = 2, binding = 1) uniform sampler2D _RimLightWorldGrid;
 
-// R = safe distance (/ 63.75) to nearest sun caster, G = safe distance (/ 63.75) to nearest RC wall/emitter
+// R = safe distance (/ 63.75) to nearest sun shadow caster
 layout(set = 2, binding = 2) uniform sampler2D _RimLightDistGrid;
 
-// 256 x 256 HDR world-space 2D GI irradiance resolved from Radiance Cascades
+// HDR world-space 2D GI irradiance resolved from unified Radiance Cascades (aspect-matched: 256x128 / 256x256 / 128x256)
 layout(set = 2, binding = 3) uniform sampler2D _RimLightGI;
 
 vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
@@ -288,19 +287,20 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     return mix(indoorBase, entranceLight, spill);
 }
 
-vec3 sampleAirGI(vec2 pos, ivec2 airCell, vec2 giOrigin, float invSpan, float margin, ivec2 mapSize) {
-    // Keep every GI lookup clear of adjacent zeroed wall probes in BOTH axes so straight walls,
-    // closed doors, floors, and room corner blocks meet at the exact same sample point with zero seam.
-    if (fetchCell(airCell + ivec2(-1, 0), mapSize).g > 0.5) pos.x = max(pos.x, float(airCell.x) + margin);
-    if (fetchCell(airCell + ivec2( 1, 0), mapSize).g > 0.5) pos.x = min(pos.x, float(airCell.x + 1) - margin);
-    if (fetchCell(airCell + ivec2( 0,-1), mapSize).g > 0.5) pos.y = max(pos.y, float(airCell.y) + margin);
-    if (fetchCell(airCell + ivec2( 0, 1), mapSize).g > 0.5) pos.y = min(pos.y, float(airCell.y + 1) - margin);
-
+vec3 sampleAirGI(vec2 pos, vec2 giOrigin, vec2 invSpan, int giH) {
     vec2 uv = (pos - giOrigin) * invSpan;
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
         return vec3(0.0);
     }
-    return textureLod(_RimLightGI, uv, 0.0).rgb;
+    // Map [0, 1] into image rows [0 .. giH - 1] and clamp half a texel inside so hardware bilinear
+    // filtering NEVER taps the self-describing metadata row stored at y = giH.
+    float v = clamp(uv.y * float(giH), 0.5, float(giH) - 0.5) / float(giH + 1);
+    // _RimLightGI stores alpha = 1.0 on air probes and 0.0 (with rgb = 0) on solid wall probes.
+    // Hardware bilinear filtering yields rgb = sum(w_i * air_i * L_i) and a = sum(w_i * air_i),
+    // so rgb / a gives exact, continuous wall-aware interpolation across cardinal AND diagonal
+    // wall corners and doorway thresholds with zero brightness discontinuities.
+    vec4 gi = textureLod(_RimLightGI, vec2(uv.x, v), 0.0);
+    return gi.a > 0.001 ? gi.rgb / gi.a : vec3(0.0);
 }
 
 vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
@@ -308,10 +308,25 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
         return vec3(0.0);
     }
 
-    vec2 giOrigin = u._RimLightGIBounds.xy;
-    float invSpan = u._RimLightGIBounds.z;
-    float probeWorld = 1.0 / (256.0 * invSpan);
-    float margin = min(probeWorld * 0.75, 0.45);
+    // Read world bounds welded directly into row y = giH of the bound _RimLightGI texture so bounds
+    // and GI pixels are atomically inseparable across MainThread/RenderThread frame pipelining.
+    ivec2 texSize = textureSize(_RimLightGI, 0);
+    int giW = texSize.x;
+    int giH = texSize.y - 1;
+    if (giW < 16 || giH < 16) {
+        return vec3(0.0);
+    }
+
+    vec4 meta = texelFetch(_RimLightGI, ivec2(0, giH), 0);
+    if (meta.z < 4.0 || meta.w < 4.0) {
+        return vec3(0.0);
+    }
+
+    vec2 giOrigin = meta.xy;
+    vec2 invSpan = 1.0 / meta.zw;
+    // Constant tiny step into open air: sampleAirGI's rgb / a normalization already isolates air probes
+    // right up to the wall seam, avoiding both wall-base seams and zoom-dependent brightness shifts.
+    const float margin = 0.02;
 
     ivec2 cell = ivec2(floor(worldXZ));
     float blockG = fetchCell(cell, mapSize).g;
@@ -320,7 +335,7 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
     vec3 gi = vec3(0.0);
 
     if (!isWall) {
-        gi = sampleAirGI(worldXZ, cell, giOrigin, invSpan, margin, mapSize);
+        gi = sampleAirGI(worldXZ, giOrigin, invSpan, giH);
     } else if (isClosedDoor) {
         // Closed doors are thin panels rather than thick roofed wall caps: keep the entire door softly readable
         // across both sides with a natural gradient toward the lit room, while still blocking 100% of light behind it.
@@ -335,10 +350,10 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
         bool openW = fetchCell(cW, mapSize).g < 0.5;
         bool openE = fetchCell(cE, mapSize).g < 0.5;
 
-        vec3 giS = openS ? sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), cS, giOrigin, invSpan, margin, mapSize) : vec3(0.0);
-        vec3 giN = openN ? sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), cN, giOrigin, invSpan, margin, mapSize) : vec3(0.0);
-        vec3 giW = openW ? sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), cW, giOrigin, invSpan, margin, mapSize) : vec3(0.0);
-        vec3 giE = openE ? sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), cE, giOrigin, invSpan, margin, mapSize) : vec3(0.0);
+        vec3 giS = openS ? sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giN = openN ? sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giW = openW ? sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giE = openE ? sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
 
         if (openN || openS) {
             vec3 vert = mix(giS, giN, uLocal.y) * 0.55 + max(giN, giS) * 0.45;
@@ -371,19 +386,19 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
         bool openE = fetchCell(cE, mapSize).g < 0.5;
 
         if (wS > 0.001 && openS) {
-            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), cS, giOrigin, invSpan, margin, mapSize) * wS;
+            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) * wS;
             wSum += wS;
         }
         if (wN > 0.001 && openN) {
-            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), cN, giOrigin, invSpan, margin, mapSize) * wN;
+            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) * wN;
             wSum += wN;
         }
         if (wW > 0.001 && openW) {
-            sum += sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), cW, giOrigin, invSpan, margin, mapSize) * wW;
+            sum += sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) * wW;
             wSum += wW;
         }
         if (wE > 0.001 && openE) {
-            sum += sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), cE, giOrigin, invSpan, margin, mapSize) * wE;
+            sum += sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) * wE;
             wSum += wE;
         }
 
@@ -400,7 +415,7 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
                 dx > 0 ? float(cell.x + 1) + margin : float(cell.x) - margin,
                 dy > 0 ? float(cell.y + 1) + margin : float(cell.y) - margin
             );
-            sum += sampleAirGI(cornerPos, cDiag, giOrigin, invSpan, margin, mapSize) * wDiag;
+            sum += sampleAirGI(cornerPos, giOrigin, invSpan, giH) * wDiag;
             wSum += wDiag;
         }
 
@@ -432,18 +447,16 @@ void main() {
 
     ivec2 mapSize = textureSize(_RimLightWorldGrid, 0);
 
-    // Start from complete darkness (Step 1) — accumulate radiance in linear space so point lights
-    // illuminate dark rooms warmly without overpowering bright outdoor sunlight.
+    // Accumulate radiance in linear space so point lights illuminate dark rooms warmly without
+    // overpowering bright outdoor sunlight.
     vec3 totalLinear = vec3(0.0);
 
-    // Add Sky Light + Roof Occlusion + Directional Sun/Moon Shadows (Step 2 + Step 5)
     if (u._RimLightLighting.y > 0.5) {
         vec3 skySrgb = max(computeSkyLighting(vWorldPos.xz, mapSize), vec3(0.0));
         totalLinear += pow(skySrgb, vec3(2.2));
     }
 
-    // Add Map Point Lights via Radiance Cascades 2D GI
-    if (u._RimLightGIBounds.w > 0.5) {
+    if (u._RimLightPoint.x > 0.5 && u._RimLightPoint.w > 0.5) {
         totalLinear += sampleRadianceGI(vWorldPos.xz, mapSize);
     }
 
