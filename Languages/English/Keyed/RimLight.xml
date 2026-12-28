@@ -13,6 +13,8 @@
   <RimLight_SunShadowStrength>Contrast: {VALUE}</RimLight_SunShadowStrength>
   <RimLight_SunShadowSoftness>Softness: {VALUE}</RimLight_SunShadowSoftness>
   <RimLight_DawnDuskTint>Warm/cool tint: {VALUE}</RimLight_DawnDuskTint>
+  <RimLight_RainWetnessEnabled>Rain wetness</RimLight_RainWetnessEnabled>
+  <RimLight_RainWetnessStrength>Intensity: {VALUE}</RimLight_RainWetnessStrength>
 
   <RimLight_PointLightsEnabled>Map lights</RimLight_PointLightsEnabled>
   <RimLight_GiQuality>Quality: {VALUE}</RimLight_GiQuality>

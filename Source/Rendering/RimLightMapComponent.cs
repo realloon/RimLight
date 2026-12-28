@@ -59,6 +59,9 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private Texture2D? _emissiveTexture;
     private Texture2D? _waterTexture;
     private bool _waterGridDirty = true;
+    private float _groundWetness;
+    private bool _wetnessInitialized;
+    private int _snowRefreshTicks;
     private float _skyFadeProgress = 1f;
     private bool _skyFadeStartedThisFrame;
     private bool _fullGridDirty;
@@ -83,6 +86,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private Color32[] _emissivePixels = [];
     private uint[] _uploadedEmissive = [];
     private byte[] _waterDepthRaw = [];
+    private byte[] _wetSurfaceRaw = [];
     private Color32[] _waterPixels = [];
     private readonly ProjectileLightGpu[] _dynamicLights = new ProjectileLightGpu[MaxDynamicLights];
     private readonly float[] _dynamicLightDistSq = new float[MaxDynamicLights];
@@ -94,6 +98,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     internal Texture2D? EmissiveGridTexture => _emissiveTexture;
     internal Texture2D? WaterGridTexture => _waterTexture;
     internal bool HasWater { get; private set; }
+    internal float GroundWetness => _groundWetness;
     internal ReadOnlySpan<ProjectileLightGpu> ActiveDynamicLights => _dynamicLights.AsSpan(0, DynamicLightCount);
     internal int DynamicLightCount { get; private set; }
     internal int WorldGridVersion { get; private set; }
@@ -109,6 +114,11 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
     public override void FinalizeInit() {
         base.FinalizeInit();
+        if (!_wetnessInitialized) {
+            _groundWetness = ComputeInstantTargetWetness();
+            _wetnessInitialized = true;
+        }
+
         if (_eventsSubscribed) {
             return;
         }
@@ -122,6 +132,48 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         map.events.CellFogChanged += OnCellFogChanged;
         map.events.MapFogged += OnMapFogged;
         _eventsSubscribed = true;
+    }
+
+    public override void ExposeData() {
+        base.ExposeData();
+        Scribe_Values.Look(ref _groundWetness, "groundWetness");
+        if (Scribe.mode == LoadSaveMode.PostLoadInit && _groundWetness > 0f) {
+            _wetnessInitialized = true;
+        }
+    }
+
+    public override void MapComponentTick() {
+        var rainRate = map.weatherManager.RainRate;
+        var snowRate = map.weatherManager.SnowRate;
+        var liquidRain = rainRate > 0.01f && rainRate >= snowRate && map.mapTemperature.OutdoorTemp > -1f;
+
+        if (!_wetnessInitialized) {
+            _groundWetness = liquidRain ? Math.Clamp(rainRate * 1.4f, 0f, 1f) : 0f;
+            _wetnessInitialized = true;
+        }
+
+        if (liquidRain) {
+            var target = Math.Clamp(rainRate * 1.5f, 0f, 1f);
+            _groundWetness = _groundWetness < target
+                ? MathF.Min(target, _groundWetness + 0.0014f)
+                : MathF.Max(target, _groundWetness - 0.0004f);
+        } else if (_groundWetness > 0f) {
+            // Dry gently over ~1.4 game hours after rain stops so courtyards stay cozy and damp briefly
+            _groundWetness = MathF.Max(0f, _groundWetness - 0.00028f);
+        }
+
+        if (snowRate > 0.01f && ++_snowRefreshTicks >= 120) {
+            _snowRefreshTicks = 0;
+            _waterGridDirty = true;
+        }
+    }
+
+    private float ComputeInstantTargetWetness() {
+        var rainRate = map.weatherManager.RainRate;
+        var snowRate = map.weatherManager.SnowRate;
+        return rainRate > 0.01f && rainRate >= snowRate && map.mapTemperature.OutdoorTemp > -1f
+            ? Math.Clamp(rainRate * 1.4f, 0f, 1f)
+            : 0f;
     }
 
     public void RebuildWorldGrid() {
@@ -555,7 +607,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             ApplyDirtyDoors();
         }
 
-        if (useRc && (_waterGridDirty || _waterTexture == null)) {
+        var needWaterGrid = useRc || (s.Enabled && s.RainWetnessEnabled && _groundWetness > 0.001f);
+        if (needWaterGrid && (_waterGridDirty || _waterTexture == null)) {
             RebuildWaterGrid();
         }
 
@@ -684,29 +737,40 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         var terrainGrid = map.terrainGrid;
         var fogGrid = map.fogGrid;
+        var snowGrid = map.snowGrid;
         var hasWater = false;
 
         for (var i = 0; i < cellCount; i++) {
             var terrain = terrainGrid.TerrainAt(i);
+            if (fogGrid.IsFogged(i) || terrain == null) {
+                _waterDepthRaw[i] = 0;
+                _wetSurfaceRaw[i] = 0;
+                continue;
+            }
+
             // Filter by waterDepthMaterial != null so muddy Marsh (which tags Water but uses FadeRough land
             // shading) is excluded while all real open water (lakes, rivers, oceans, toxic/flood water) matches.
-            if (terrain is { waterDepthMaterial: not null } && !fogGrid.IsFogged(i)) {
+            if (terrain.waterDepthMaterial != null) {
                 var depth = terrain.passability == Traversability.Impassable
                     ? (byte)255
                     : terrain.pathCost >= 40
                         ? (byte)184
                         : (byte)112;
                 _waterDepthRaw[i] = depth;
+                _wetSurfaceRaw[i] = 0;
                 hasWater = true;
             } else {
                 _waterDepthRaw[i] = 0;
+                // Deep snow stays dry/matte; constructed floors puddle more smoothly than porous soil
+                _wetSurfaceRaw[i] = snowGrid.GetDepth(map.cellIndices.IndexToCell(i)) > 0.25f
+                    ? (byte)0
+                    : terrain.natural
+                        ? (byte)175
+                        : (byte)255;
             }
         }
 
         HasWater = hasWater;
-        if (!hasWater) {
-            return;
-        }
 
         for (var z = 0; z < height; z++) {
             var row = z * width;
@@ -714,7 +778,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 var idx = row + x;
                 var depth = _waterDepthRaw[idx];
                 if (depth == 0) {
-                    _waterPixels[idx] = new Color32(0, 0, 0, 255);
+                    _waterPixels[idx] = new Color32(0, 0, _wetSurfaceRaw[idx], 255);
                     continue;
                 }
 
@@ -1262,6 +1326,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _emissivePixels = new Color32[cellCount];
         _uploadedEmissive = new uint[cellCount];
         _waterDepthRaw = new byte[cellCount];
+        _wetSurfaceRaw = new byte[cellCount];
         _waterPixels = new Color32[cellCount];
         _waterGridDirty = true;
         _emissiveUploaded = false;

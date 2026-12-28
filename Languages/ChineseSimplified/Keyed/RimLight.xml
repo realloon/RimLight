@@ -13,6 +13,8 @@
   <RimLight_SunShadowStrength>对比度：{VALUE}</RimLight_SunShadowStrength>
   <RimLight_SunShadowSoftness>柔和度：{VALUE}</RimLight_SunShadowSoftness>
   <RimLight_DawnDuskTint>冷暖光色：{VALUE}</RimLight_DawnDuskTint>
+  <RimLight_RainWetnessEnabled>雨天湿润</RimLight_RainWetnessEnabled>
+  <RimLight_RainWetnessStrength>强度：{VALUE}</RimLight_RainWetnessStrength>
 
   <RimLight_PointLightsEnabled>地图光源</RimLight_PointLightsEnabled>
   <RimLight_GiQuality>质量：{VALUE}</RimLight_GiQuality>

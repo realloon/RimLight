@@ -22,6 +22,8 @@ public sealed class RimLightSettings : ModSettings {
     private const float DefaultSunShadowStrength = 0.70f;
     private const float DefaultSunShadowSoftness = 0.55f;
     private const float DefaultDawnDuskTint = 0.80f;
+    private const bool DefaultRainWetnessEnabled = true;
+    private const float DefaultRainWetnessStrength = 1.00f;
 
     private const bool DefaultPointLightsEnabled = true;
     private const RimLightGiQuality DefaultGiQuality = RimLightGiQuality.Standard;
@@ -53,6 +55,8 @@ public sealed class RimLightSettings : ModSettings {
     public float SunShadowStrength = DefaultSunShadowStrength;
     public float SunShadowSoftness = DefaultSunShadowSoftness;
     public float DawnDuskTint = DefaultDawnDuskTint;
+    public bool RainWetnessEnabled = DefaultRainWetnessEnabled;
+    public float RainWetnessStrength = DefaultRainWetnessStrength;
 
     public bool PointLightsEnabled = DefaultPointLightsEnabled;
     public RimLightGiQuality GiQuality = DefaultGiQuality;
@@ -84,6 +88,8 @@ public sealed class RimLightSettings : ModSettings {
         SunShadowStrength = DefaultSunShadowStrength;
         SunShadowSoftness = DefaultSunShadowSoftness;
         DawnDuskTint = DefaultDawnDuskTint;
+        RainWetnessEnabled = DefaultRainWetnessEnabled;
+        RainWetnessStrength = DefaultRainWetnessStrength;
 
         PointLightsEnabled = DefaultPointLightsEnabled;
         GiQuality = DefaultGiQuality;
@@ -117,6 +123,8 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref SunShadowStrength, nameof(SunShadowStrength), DefaultSunShadowStrength);
         Scribe_Values.Look(ref SunShadowSoftness, nameof(SunShadowSoftness), DefaultSunShadowSoftness);
         Scribe_Values.Look(ref DawnDuskTint, nameof(DawnDuskTint), DefaultDawnDuskTint);
+        Scribe_Values.Look(ref RainWetnessEnabled, nameof(RainWetnessEnabled), DefaultRainWetnessEnabled);
+        Scribe_Values.Look(ref RainWetnessStrength, nameof(RainWetnessStrength), DefaultRainWetnessStrength);
 
         Scribe_Values.Look(ref PointLightsEnabled, nameof(PointLightsEnabled), DefaultPointLightsEnabled);
         Scribe_Values.Look(ref GiQuality, nameof(GiQuality), DefaultGiQuality);

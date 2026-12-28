@@ -105,6 +105,14 @@ internal sealed class RimLightSettingsView {
     }
 
     private static void DrawPostProcessingSection(Listing_Standard list, RimLightSettings settings) {
+        list.CheckboxLabeled("RimLight_RainWetnessEnabled".Translate(), ref settings.RainWetnessEnabled);
+        if (settings.RainWetnessEnabled && settings.AdvancedMode) {
+            BeginIndent(list);
+            DrawPercentSlider(list, "RimLight_RainWetnessStrength", ref settings.RainWetnessStrength, 0f, 1.5f);
+            EndIndent(list);
+        }
+
+        list.Gap();
         list.CheckboxLabeled("RimLight_BloomEnabled".Translate(), ref settings.BloomEnabled);
         if (settings.BloomEnabled && settings.AdvancedMode) {
             BeginIndent(list);
