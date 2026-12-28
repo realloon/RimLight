@@ -145,12 +145,6 @@ void main() {
 
     vec2 probeWorld = originXZ + ((vec2(probeCoord) + 0.5) / vec2(probeSide)) * spanTiles;
 
-    // Exact 1-tile wall test at probeWorld (avoids +0.5-texel NE shift from quantized _SceneTex lookup)
-    if (isWallWorld(probeWorld, mapSize)) {
-        outColor = vec4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-
     float angle = (float(dirIdx) + 0.5) * (TWO_PI / float(numDirs));
     vec2 dir = vec2(cos(angle), sin(angle));
 
@@ -174,6 +168,17 @@ void main() {
         : vec4(0.0);
 
     vec2 startPos = probeWorld + dir * tMin;
+    // Test wall occlusion at the ray interval's actual startPos (probeWorld + dir * tMin) rather than probeWorld:
+    // - For c == 0 (tMin == 0), startPos == probeWorld, so solid wall probes are zeroed identically.
+    // - For c >= 1, a coarse probe sitting inside a wall or on an integer N/E wall boundary still serves as a
+    //   valid Bilinear Fix anchor for rays whose interval starts in open air inside the room, eliminating the
+    //   asymmetric wall/corner darkening caused by killing upper-cascade wall probes.
+    // - Deep inside mountains or for rays starting inside rock, this still early-outs immediately at zero cost.
+    if (isWallWorld(startPos, mapSize)) {
+        outColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
     vec2 startUv = (startPos - originXZ) * invSpan;
     float safe0 = (startUv.x >= 0.0 && startUv.y >= 0.0 && startUv.x < 1.0 && startUv.y < 1.0)
         ? texelFetch(_SceneSdf, clamp(ivec2(startUv * vec2(jfaSize)), ivec2(0), jfaSize - 1), 0).r * texelWorld
