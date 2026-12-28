@@ -11,6 +11,8 @@ namespace RimLight.Rendering;
 
 internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
     private const int MipCount = 7;
+    private static readonly int WaterOutputTexPropId = ShaderPropertyId.GetOrCreate("_WaterOutputTex");
+    private static readonly int GiTexPropId = ShaderPropertyId.GetOrCreate("_RimLightGI");
 
     private sealed record FrameSnapshot(
         float BloomIntensity,
@@ -22,6 +24,10 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         float Vignette,
         float VanillaSaturation,
         GpuTextureAllocation? EmissiveGrid,
+        bool WaterSheenActive,
+        GpuTextureAllocation? WaterGrid,
+        GpuTextureAllocation? WaterOutput,
+        GpuTextureAllocation? GiTex,
         float CamCenterX,
         float CamCenterZ,
         float CamHalfHeight,
@@ -61,8 +67,16 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         public float Vignette;
         public float Warmth;
         public float VanillaSaturation;
+        public float WaterSheenActive;
+        public float PointIntensity;
+        public float CamMinX;
+        public float CamMaxZ;
+        public float CamSizeX;
+        public float CamSizeZ;
+        public float MapWidth;
+        public float MapHeight;
+        public float HasWaterOutput;
         public float Pad0;
-        public float Pad1;
     }
 
     private readonly PostFxFeature _vanillaPostFx;
@@ -75,12 +89,25 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
     private int _bloomBaseWidth;
     private int _bloomBaseHeight;
     private bool _bloomExtractedThisFrame;
+    private bool _depthSampleableThisFrame;
     private bool _disposed;
 
     public bool IsActive {
         get {
             var s = RimLightMod.Settings;
-            return !_disposed && s.Enabled && (s.BloomEnabled || s.TonemapEnabled) && _vanillaPostFx.IsActive;
+            if (_disposed || !s.Enabled || !_vanillaPostFx.IsActive) {
+                return false;
+            }
+
+            if (s.BloomEnabled || s.TonemapEnabled) {
+                return true;
+            }
+
+            return s.LightingEnabled
+                   && s.PointLightsEnabled
+                   && Current.ProgramState == ProgramState.Playing
+                   && WorldRendererUtility.DrawingMap
+                   && Find.CurrentMap?.GetComponent<RimLightMapComponent>()?.HasWater == true;
         }
     }
 
@@ -105,28 +132,48 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
         var s = RimLightMod.Settings;
         GpuTextureAllocation? emissiveGrid = null;
+        GpuTextureAllocation? waterGrid = null;
+        GpuTextureAllocation? waterOutput = null;
+        GpuTextureAllocation? giTex = null;
+        var waterSheenActive = false;
         var camCenterX = 0f;
         var camCenterZ = 0f;
         var camHalfHeight = 0f;
         var mapWidth = 0f;
         var mapHeight = 0f;
 
-        if (s.BloomEnabled &&
-            s.LightingEnabled &&
+        if (s.LightingEnabled &&
             s.PointLightsEnabled &&
             Current.ProgramState == ProgramState.Playing &&
             WorldRendererUtility.DrawingMap) {
             var map = Find.CurrentMap;
             var cam = Find.Camera;
             var comp = map?.GetComponent<RimLightMapComponent>();
-            if (map != null && cam != null && comp != null && comp.EmissiveGridTexture?.GpuResource is { } gpu) {
-                emissiveGrid = gpu;
+            if (map != null && cam != null && comp != null) {
                 var pos = cam.transform.position;
                 camCenterX = pos.x;
                 camCenterZ = pos.z;
                 camHalfHeight = cam.orthographicSize;
                 mapWidth = map.Size.x;
                 mapHeight = map.Size.z;
+
+                if (s.BloomEnabled) {
+                    emissiveGrid = comp.EmissiveGridTexture?.GpuResource;
+                }
+
+                if (comp.HasWater &&
+                    comp.GiWindowReady &&
+                    comp.WaterGridTexture?.GpuResource is { } wgGpu &&
+                    GlobalShaderState.TryGetTexture(GiTexPropId, out var gt) &&
+                    gt?.GpuResource is { } gGpu) {
+                    waterSheenActive = true;
+                    waterGrid = wgGpu;
+                    giTex = gGpu;
+                    if (GlobalShaderState.TryGetTexture(WaterOutputTexPropId, out var wt) &&
+                        wt?.GpuResource is { } woGpu) {
+                        waterOutput = woGpu;
+                    }
+                }
             }
         }
 
@@ -140,6 +187,10 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             Vignette: s.TonemapEnabled ? s.Vignette : 0f,
             VanillaSaturation: _vanillaComposite.Saturation,
             EmissiveGrid: emissiveGrid,
+            WaterSheenActive: waterSheenActive,
+            WaterGrid: waterGrid,
+            WaterOutput: waterOutput,
+            GiTex: giTex,
             CamCenterX: camCenterX,
             CamCenterZ: camCenterZ,
             CamHalfHeight: camHalfHeight,
@@ -224,6 +275,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         _bloomBaseWidth = 0;
         _bloomBaseHeight = 0;
         _bloomExtractedThisFrame = false;
+        _depthSampleableThisFrame = false;
     }
 
     private sealed class BloomExtractPass(RimLightRenderFeature owner)
@@ -235,6 +287,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             pushConstantSize: Marshal.SizeOf<ExtractPush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             owner._bloomExtractedThisFrame = false;
+            owner._depthSampleableThisFrame = false;
             if (featurePayload is not FrameSnapshot snapshot) {
                 return;
             }
@@ -243,6 +296,40 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             var scene = owner.GetSceneColor(frame);
             if (scene == null) {
                 return;
+            }
+
+            // Transition MapMainPass reverse-Z depth outside the swapchain render pass so CompositeGradePass
+            // can mask upright 3D cutouts (wading pawns, trees, walls) when adding subtle water GI sheen.
+            if (snapshot.WaterSheenActive && scene.HasDepth && scene.Depth != null) {
+                var depthAspect = scene.DepthFormat is VkFormat.D24UNormS8UInt
+                    or VkFormat.D32SFloatS8UInt
+                    or VkFormat.D16UNormS8UInt
+                    ? VkImageAspectFlags.DepthBit | VkImageAspectFlags.StencilBit
+                    : VkImageAspectFlags.DepthBit;
+                var depthBarrier = new VkImageMemoryBarrier {
+                    SrcAccessMask = VkAccessFlags.DepthStencilAttachmentWriteBit,
+                    DstAccessMask = VkAccessFlags.ShaderReadBit,
+                    OldLayout = VkImageLayout.DepthStencilAttachmentOptimal,
+                    NewLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                    SrcQueueFamilyIndex = -1,
+                    DstQueueFamilyIndex = -1,
+                    Image = scene.Depth.Image,
+                    SubresourceRange = new VkImageSubresourceRange {
+                        AspectMask = depthAspect,
+                        BaseMipLevel = 0,
+                        LevelCount = 1,
+                        BaseArrayLayer = 0,
+                        LayerCount = 1
+                    }
+                };
+                ctx.CommandBuffer.PipelineBarrier(
+                    VkPipelineStageFlags.EarlyFragmentTestsBit | VkPipelineStageFlags.LateFragmentTestsBit,
+                    VkPipelineStageFlags.FragmentShaderBit,
+                    VkDependencyFlags.None,
+                    default,
+                    default,
+                    new ReadOnlySpan<VkImageMemoryBarrier>(in depthBarrier));
+                owner._depthSampleableThisFrame = true;
             }
 
             owner.EnsureBloomTargets(in ctx);
@@ -351,7 +438,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         : PostEffectPass(
             "RimLightComposite",
             "RimLightComposite.frag.glsl",
-            [0, 1],
+            [0, 1, 2, 3, 4, 5],
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<CompositePush>()) {
         public override bool PreBackbuffer => false;
@@ -369,8 +456,21 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return;
             }
 
-            SetInput(0, scene.Color, owner._vanillaComposite.Sampler);
+            var sampler = owner._vanillaComposite.Sampler;
+            var waterSheen = snapshot.WaterSheenActive
+                             && owner._depthSampleableThisFrame
+                             && snapshot.WaterGrid != null
+                             && snapshot.GiTex != null
+                             && snapshot.CamHalfHeight > 0.01f;
+            var aspect = (float)ctx.Extent.Width / Math.Max(1, ctx.Extent.Height);
+            var halfW = snapshot.CamHalfHeight * aspect;
+
+            SetInput(0, scene.Color, sampler);
             SetInput(1, owner._upMips[frame, 0]);
+            SetInput(2, waterSheen ? scene.DepthSampleView : scene.Color.ImageView, sampler);
+            SetInput(3, waterSheen && snapshot.WaterOutput != null ? snapshot.WaterOutput : scene.Color, sampler);
+            SetInput(4, waterSheen ? snapshot.WaterGrid! : scene.Color, sampler);
+            SetInput(5, waterSheen ? snapshot.GiTex! : scene.Color, sampler);
 
             var push = new CompositePush {
                 BloomIntensity = snapshot.BloomIntensity,
@@ -378,7 +478,16 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 TonemapEnabled = snapshot.TonemapEnabled,
                 Vignette = snapshot.Vignette,
                 Warmth = snapshot.Warmth,
-                VanillaSaturation = snapshot.VanillaSaturation
+                VanillaSaturation = snapshot.VanillaSaturation,
+                WaterSheenActive = waterSheen ? 1f : 0f,
+                PointIntensity = snapshot.PointIntensity,
+                CamMinX = snapshot.CamCenterX - halfW,
+                CamMaxZ = snapshot.CamCenterZ + snapshot.CamHalfHeight,
+                CamSizeX = halfW * 2f,
+                CamSizeZ = snapshot.CamHalfHeight * 2f,
+                MapWidth = snapshot.MapWidth,
+                MapHeight = snapshot.MapHeight,
+                HasWaterOutput = waterSheen && snapshot.WaterOutput != null ? 1f : 0f
             };
             SetPushConstants(in push);
             RecordInline(in ctx, ctx.RenderPass, ctx.SampleCount);

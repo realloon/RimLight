@@ -5,12 +5,20 @@ layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D _SceneTex;
 layout(set = 0, binding = 1) uniform sampler2D _BloomTex;
+layout(set = 0, binding = 2) uniform sampler2D _SceneDepth;
+layout(set = 0, binding = 3) uniform sampler2D _WaterOutputTex;
+layout(set = 0, binding = 4) uniform sampler2D _WaterGrid;
+layout(set = 0, binding = 5) uniform sampler2D _RimLightGI;
 
 // p0: x = bloomIntensity, y = exposure, z = tonemapEnabled, w = vignette
-// p1: x = warmth, y = vanillaSaturation, z = unused, w = unused
+// p1: x = warmth, y = vanillaSaturation, z = waterSheenActive (0 or 1), w = pointIntensity
+// p2: x = camMinX, y = camMaxZ, z = camSizeX, w = camSizeZ
+// p3: x = mapWidth, y = mapHeight, z = hasWaterOutput, w = unused
 layout(push_constant) uniform Push {
     vec4 p0;
     vec4 p1;
+    vec4 p2;
+    vec4 p3;
 } pc;
 
 vec3 AgxDefaultContrastApprox(vec3 x) {
@@ -56,9 +64,85 @@ vec3 AgxFilmSrgb(vec3 val) {
     return clamp(agxMatInv * val, 0.0, 1.0);
 }
 
+vec3 sampleWaterAirGI(vec2 pos, vec2 giOrigin, vec2 invSpan, int giH) {
+    vec2 uv = (pos - giOrigin) * invSpan;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        return vec3(0.0);
+    }
+    float v = clamp(uv.y * float(giH), 0.5, float(giH) - 0.5) / float(giH + 1);
+    vec4 gi = textureLod(_RimLightGI, vec2(uv.x, v), 0.0);
+    return gi.a > 0.001 ? gi.rgb / gi.a : vec3(0.0);
+}
+
+// Physical top-down water Fresnel sheen (~3-5% reflectance) from dynamic GI lights & projectiles:
+// unlike matte soil (dark diffuse albedo), rippled water directly reflects a small fraction of incident
+// light across wave crests, giving dark night water a soft, wet colored glow with zero extra render passes.
+vec3 computeWaterGiSheen() {
+    ivec2 depthSize = textureSize(_SceneDepth, 0);
+    ivec2 depthCoord = clamp(ivec2(vUv * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
+    if (texelFetch(_SceneDepth, depthCoord, 0).r > 1e-5) {
+        return vec3(0.0);
+    }
+
+    vec2 worldXZ = vec2(pc.p2.x + vUv.x * pc.p2.z, pc.p2.y - vUv.y * pc.p2.w);
+    vec2 mapSizeF = pc.p3.xy;
+    if (worldXZ.x < 0.0 || worldXZ.y < 0.0 || worldXZ.x >= mapSizeF.x || worldXZ.y >= mapSizeF.y) {
+        return vec3(0.0);
+    }
+
+    ivec2 cell = ivec2(floor(worldXZ));
+    float waterDepth = texelFetch(_WaterGrid, cell, 0).r;
+    if (waterDepth < 0.05) {
+        return vec3(0.0);
+    }
+
+    ivec2 giTexSize = textureSize(_RimLightGI, 0);
+    int giH = giTexSize.y - 1;
+    if (giTexSize.x < 16 || giH < 16) {
+        return vec3(0.0);
+    }
+
+    vec4 meta = texelFetch(_RimLightGI, ivec2(0, giH), 0);
+    if (meta.z < 4.0 || meta.w < 4.0) {
+        return vec3(0.0);
+    }
+
+    vec2 giOrigin = meta.xy;
+    vec2 invSpan = 1.0 / meta.zw;
+
+    // Modulate sheen softly with RimWorld's real flow-mapped _WaterOutputTex wave slope
+    vec2 waveGrad = vec2(0.0);
+    if (pc.p3.z > 0.5) {
+        vec2 wTexel = 1.0 / vec2(textureSize(_WaterOutputTex, 0));
+        float hL = textureLod(_WaterOutputTex, vUv + vec2(-1.5, 0.0) * wTexel, 0.0).r;
+        float hR = textureLod(_WaterOutputTex, vUv + vec2( 1.5, 0.0) * wTexel, 0.0).r;
+        float hU = textureLod(_WaterOutputTex, vUv + vec2(0.0, -1.5) * wTexel, 0.0).r;
+        float hD = textureLod(_WaterOutputTex, vUv + vec2(0.0,  1.5) * wTexel, 0.0).r;
+        waveGrad = vec2(hR - hL, hU - hD) * 14.0;
+    }
+
+    vec3 giC = sampleWaterAirGI(worldXZ, giOrigin, invSpan, giH);
+    vec3 giPert = sampleWaterAirGI(worldXZ + waveGrad * 0.45, giOrigin, invSpan, giH);
+    vec3 gi = max(giC, giPert) * pc.p1.w;
+    float peak = max(gi.r, max(gi.g, gi.b));
+    if (peak <= 1e-4) {
+        return vec3(0.0);
+    }
+    gi *= 1.0 / (1.0 + 0.35 * peak);
+
+    float shoreFade = smoothstep(0.18, 0.72, textureLod(_WaterGrid, worldXZ / mapSizeF, 0.0).g);
+    float fresnel = mix(0.030, 0.048, clamp(waterDepth, 0.0, 1.0));
+    float waveMod = clamp(0.78 + length(waveGrad) * 2.2, 0.78, 1.45);
+    return gi * (fresnel * waveMod * shoreFade);
+}
+
 void main() {
     vec3 srgb = max(textureLod(_SceneTex, vUv, 0.0).rgb, vec3(0.0));
     vec3 lin = pow(srgb, vec3(2.2));
+
+    if (pc.p1.z > 0.5 && pc.p1.w > 0.001) {
+        lin += computeWaterGiSheen();
+    }
 
     vec3 bloom = max(textureLod(_BloomTex, vUv, 0.0).rgb, vec3(0.0));
     lin += bloom * pc.p0.x;

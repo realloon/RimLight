@@ -57,6 +57,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private Texture2D? _prevGridTexture;
     private Texture2D? _distTexture;
     private Texture2D? _emissiveTexture;
+    private Texture2D? _waterTexture;
+    private bool _waterGridDirty = true;
     private float _skyFadeProgress = 1f;
     private bool _skyFadeStartedThisFrame;
     private bool _fullGridDirty;
@@ -80,6 +82,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private float[] _emissiveAccum = [];
     private Color32[] _emissivePixels = [];
     private uint[] _uploadedEmissive = [];
+    private byte[] _waterDepthRaw = [];
+    private Color32[] _waterPixels = [];
     private readonly ProjectileLightGpu[] _dynamicLights = new ProjectileLightGpu[MaxDynamicLights];
     private readonly float[] _dynamicLightDistSq = new float[MaxDynamicLights];
     private bool _emissiveUploaded;
@@ -88,6 +92,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
     internal Texture2D? WorldGridTexture => _gridTexture;
     internal Texture2D? EmissiveGridTexture => _emissiveTexture;
+    internal Texture2D? WaterGridTexture => _waterTexture;
+    internal bool HasWater { get; private set; }
     internal ReadOnlySpan<ProjectileLightGpu> ActiveDynamicLights => _dynamicLights.AsSpan(0, DynamicLightCount);
     internal int DynamicLightCount { get; private set; }
     internal int WorldGridVersion { get; private set; }
@@ -112,6 +118,9 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         map.events.DoorOpened += OnDoorStateChanged;
         map.events.DoorClosed += OnDoorStateChanged;
         map.events.RoofChanged += OnRoofChanged;
+        map.events.TerrainChanged += OnTerrainChanged;
+        map.events.CellFogChanged += OnCellFogChanged;
+        map.events.MapFogged += OnMapFogged;
         _eventsSubscribed = true;
     }
 
@@ -546,6 +555,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             ApplyDirtyDoors();
         }
 
+        if (useRc && (_waterGridDirty || _waterTexture == null)) {
+            RebuildWaterGrid();
+        }
+
         if (_gridTexture == null) {
             return;
         }
@@ -647,10 +660,99 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             map.events.DoorOpened -= OnDoorStateChanged;
             map.events.DoorClosed -= OnDoorStateChanged;
             map.events.RoofChanged -= OnRoofChanged;
+            map.events.TerrainChanged -= OnTerrainChanged;
+            map.events.CellFogChanged -= OnCellFogChanged;
+            map.events.MapFogged -= OnMapFogged;
             _eventsSubscribed = false;
         }
 
         DisposeGridTexture();
+    }
+
+    private void OnTerrainChanged(IntVec3 _) => _waterGridDirty = true;
+
+    private void OnCellFogChanged(IntVec3 _, bool __) => _waterGridDirty = true;
+
+    private void OnMapFogged() => _waterGridDirty = true;
+
+    private void RebuildWaterGrid() {
+        _waterGridDirty = false;
+        var width = map.Size.x;
+        var height = map.Size.z;
+        var cellCount = width * height;
+        EnsureGridBuffers(width, height, cellCount);
+
+        var terrainGrid = map.terrainGrid;
+        var fogGrid = map.fogGrid;
+        var hasWater = false;
+
+        for (var i = 0; i < cellCount; i++) {
+            var terrain = terrainGrid.TerrainAt(i);
+            // Filter by waterDepthMaterial != null so muddy Marsh (which tags Water but uses FadeRough land
+            // shading) is excluded while all real open water (lakes, rivers, oceans, toxic/flood water) matches.
+            if (terrain is { waterDepthMaterial: not null } && !fogGrid.IsFogged(i)) {
+                var depth = terrain.passability == Traversability.Impassable
+                    ? (byte)255
+                    : terrain.pathCost >= 40
+                        ? (byte)184
+                        : (byte)112;
+                _waterDepthRaw[i] = depth;
+                hasWater = true;
+            } else {
+                _waterDepthRaw[i] = 0;
+            }
+        }
+
+        HasWater = hasWater;
+        if (!hasWater) {
+            return;
+        }
+
+        for (var z = 0; z < height; z++) {
+            var row = z * width;
+            for (var x = 0; x < width; x++) {
+                var idx = row + x;
+                var depth = _waterDepthRaw[idx];
+                if (depth == 0) {
+                    _waterPixels[idx] = new Color32(0, 0, 0, 255);
+                    continue;
+                }
+
+                // 3x3 smoothed water presence gives an organic shoreline fade without boxy tile seams
+                var sum = 4;
+                var wTotal = 4;
+                for (var dz = -1; dz <= 1; dz++) {
+                    var nz = z + dz;
+                    if ((uint)nz >= (uint)height) {
+                        continue;
+                    }
+
+                    var nRow = nz * width;
+                    for (var dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dz == 0) {
+                            continue;
+                        }
+
+                        var nx = x + dx;
+                        if ((uint)nx >= (uint)width) {
+                            continue;
+                        }
+
+                        var weight = dx == 0 || dz == 0 ? 2 : 1;
+                        wTotal += weight;
+                        if (_waterDepthRaw[nRow + nx] > 0) {
+                            sum += weight;
+                        }
+                    }
+                }
+
+                var smoothMask = (byte)Math.Clamp(sum * 255 / wTotal, 0, 255);
+                _waterPixels[idx] = new Color32(depth, smoothMask, 0, 255);
+            }
+        }
+
+        _waterTexture!.SetPixels32(_waterPixels);
+        _waterTexture.Apply(updateMipmaps: false);
     }
 
     private void OnBuildingChanged(Building building) {
@@ -1136,6 +1238,17 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             wrapMode = TextureWrapMode.Clamp
         };
 
+        _waterTexture = new Texture2D(
+            width,
+            height,
+            LoadedTextureFormat.Rgba32,
+            mipChain: false,
+            linear: true) {
+            Name = "RimLightWaterGrid",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp
+        };
+
         _skyOpen = new bool[cellCount];
         _wallSkyLit = new bool[cellCount];
         _blockLight = new bool[cellCount];
@@ -1148,6 +1261,9 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _emissiveAccum = new float[cellCount * 3];
         _emissivePixels = new Color32[cellCount];
         _uploadedEmissive = new uint[cellCount];
+        _waterDepthRaw = new byte[cellCount];
+        _waterPixels = new Color32[cellCount];
+        _waterGridDirty = true;
         _emissiveUploaded = false;
         _hasStaticLights = false;
     }
@@ -1201,6 +1317,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _emissiveTexture = null;
         }
 
+        if (_waterTexture != null) {
+            _waterTexture.Dispose();
+            _waterTexture = null;
+        }
+
+        HasWater = false;
+        _waterGridDirty = true;
         DynamicLightCount = 0;
         _emissiveUploaded = false;
     }
