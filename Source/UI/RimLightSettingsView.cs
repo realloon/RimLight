@@ -1,5 +1,7 @@
 using System.Globalization;
+#if DEBUG
 using RimLight.Rendering;
+#endif
 using UnityEngine;
 using Verse;
 
@@ -7,60 +9,55 @@ namespace RimLight.UI;
 
 internal sealed class RimLightSettingsView {
     private Vector2 _scrollPosition;
-    private float _scrollContentHeight = 600f;
+    private float _scrollContentHeight = 400f;
 
     public void Draw(Rect inRect, RimLightSettings settings) {
-        var top = new Listing_Standard();
-        top.Begin(new Rect(inRect.x, inRect.y, inRect.width, 32f));
-        top.CheckboxLabeled("RimLight_Enable".Translate(), ref settings.Enabled);
-        top.End();
+        var topRect = new Rect(inRect.x, inRect.y, inRect.width, 28f);
+        var halfW = (topRect.width - 16f) * 0.5f;
+        Widgets.CheckboxLabeled(
+            new Rect(topRect.x, topRect.y, halfW, topRect.height),
+            "RimLight_Enable".Translate(),
+            ref settings.Enabled);
 
         if (!settings.Enabled) {
             return;
         }
 
-        var dividerY = inRect.y + 32f;
-        Widgets.DrawLineHorizontal(inRect.x, dividerY, inRect.width);
+        Widgets.CheckboxLabeled(
+            new Rect(topRect.x + halfW + 16f, topRect.y, halfW, topRect.height),
+            "RimLight_AdvancedMode".Translate(),
+            ref settings.AdvancedMode);
 
-        const float bottomHeight = 38f;
+        const float bottomHeight = 42f;
+        var scrollY = inRect.y + 44f;
         var scrollOutRect = new Rect(
             inRect.x,
-            dividerY + 8f,
+            scrollY,
             inRect.width,
-            Math.Max(40f, inRect.height - (dividerY + 8f - inRect.y) - bottomHeight));
-        var viewRect = new Rect(0f, 0f, scrollOutRect.width - 20f, _scrollContentHeight);
+            Math.Max(40f, inRect.height - (scrollY - inRect.y) - bottomHeight));
+        var needsScroll = _scrollContentHeight > scrollOutRect.height;
+        var viewRect = new Rect(
+            0f,
+            0f,
+            scrollOutRect.width - (needsScroll ? 20f : 4f),
+            Math.Max(_scrollContentHeight, scrollOutRect.height));
 
         Widgets.BeginScrollView(scrollOutRect, ref _scrollPosition, viewRect);
         var list = new Listing_Standard { maxOneColumn = true };
-        list.Begin(new Rect(0f, 0f, viewRect.width, Math.Max(_scrollContentHeight, 10000f)));
+        list.Begin(new Rect(0f, 0f, viewRect.width, Math.Max(_scrollContentHeight, 4000f)));
 
         DrawLightingSection(list, settings);
-        list.GapLine();
-        DrawBloomSection(list, settings);
-        list.GapLine();
-        DrawTonemapSection(list, settings);
+        list.Gap(18f);
+        DrawPostProcessingSection(list, settings);
 
-        _scrollContentHeight = list.CurHeight + 12f;
+        _scrollContentHeight = list.CurHeight + 8f;
         list.End();
         Widgets.EndScrollView();
 
-        var buttonY = inRect.yMax - 30f;
-        var buttonWidth = Math.Min(160f, (inRect.width - 12f) * 0.5f);
-        var reloadRect = new Rect(inRect.x, buttonY, buttonWidth, 30f);
-        var resetRect = new Rect(inRect.x + buttonWidth + 12f, buttonY, buttonWidth, 30f);
-
-        if (Widgets.ButtonText(reloadRect, "RimLight_ReloadShaders".Translate())) {
-            RimLightPipeline.RequestShaderReload();
-        }
-
-        if (Widgets.ButtonText(resetRect, "RimLight_ResetDefaults".Translate())) {
-            settings.ResetDefaults();
-        }
+        DrawFooter(inRect, settings);
     }
 
     private static void DrawLightingSection(Listing_Standard list, RimLightSettings settings) {
-        DrawSectionHeader(list, "RimLight_Section_Lighting");
-
         list.CheckboxLabeled("RimLight_LightingEnabled".Translate(), ref settings.LightingEnabled);
         if (!settings.LightingEnabled) {
             return;
@@ -70,29 +67,36 @@ internal sealed class RimLightSettingsView {
         list.CheckboxLabeled("RimLight_SkyLightEnabled".Translate(), ref settings.SkyLightEnabled);
         if (settings.SkyLightEnabled) {
             BeginIndent(list);
-            DrawSlider(list, "RimLight_SkyLightIntensity", ref settings.SkyLightIntensity, 0f, 1.5f);
-            DrawSlider(list, "RimLight_NightDarkness", ref settings.NightDarkness, 0f, 1.0f);
-            DrawSlider(list, "RimLight_IndoorAmbient", ref settings.IndoorAmbient, 0f, 1.0f);
+            if (settings.AdvancedMode) {
+                DrawPercentSlider(list, "RimLight_SkyLightIntensity", ref settings.SkyLightIntensity, 0f, 1.5f);
+                DrawPercentSlider(list, "RimLight_NightDarkness", ref settings.NightDarkness, 0f, 1.0f);
+                DrawPercentSlider(list, "RimLight_IndoorAmbient", ref settings.IndoorAmbient, 0f, 1.0f);
+            }
 
             list.CheckboxLabeled("RimLight_SunShadowsEnabled".Translate(), ref settings.SunShadowsEnabled);
-            if (settings.SunShadowsEnabled) {
+            if (settings.SunShadowsEnabled && settings.AdvancedMode) {
                 BeginIndent(list);
-                DrawSlider(list, "RimLight_SunShadowStrength", ref settings.SunShadowStrength, 0f, 1.0f);
-                DrawSlider(list, "RimLight_SunShadowSoftness", ref settings.SunShadowSoftness, 0f, 1.0f);
-                DrawSlider(list, "RimLight_DawnDuskTint", ref settings.DawnDuskTint, 0f, 1.0f);
+                DrawPercentSlider(list, "RimLight_SunShadowStrength", ref settings.SunShadowStrength, 0f, 1.0f);
+                DrawPercentSlider(list, "RimLight_SunShadowSoftness", ref settings.SunShadowSoftness, 0f, 1.0f);
+                DrawPercentSlider(list, "RimLight_DawnDuskTint", ref settings.DawnDuskTint, 0f, 1.0f);
                 EndIndent(list);
             }
 
             EndIndent(list);
         }
 
-        list.Gap(4f);
+        list.Gap(6f);
         list.CheckboxLabeled("RimLight_PointLightsEnabled".Translate(), ref settings.PointLightsEnabled);
         if (settings.PointLightsEnabled) {
             BeginIndent(list);
-            DrawSlider(list, "RimLight_PointLightIntensity", ref settings.PointLightIntensity, 0f, 2.5f);
-            DrawSlider(list, "RimLight_PointLightRadiusScale", ref settings.PointLightRadiusScale, 0.5f, 2.0f);
-            DrawSlider(list, "RimLight_IndirectBounce", ref settings.IndirectBounce, 0f, 0.75f);
+            DrawQualitySlider(list, ref settings.GiQuality);
+            if (settings.AdvancedMode) {
+                DrawPercentSlider(list, "RimLight_PointLightIntensity", ref settings.PointLightIntensity, 0f, 2.5f);
+                DrawMultiplierSlider(list, "RimLight_PointLightRadiusScale", ref settings.PointLightRadiusScale,
+                    0.5f, 2.0f);
+                DrawPercentSlider(list, "RimLight_IndirectBounce", ref settings.IndirectBounce, 0f, 0.75f);
+            }
+
             list.CheckboxLabeled("RimLight_ProjectileLightsEnabled".Translate(), ref settings.ProjectileLightsEnabled);
             EndIndent(list);
         }
@@ -100,52 +104,97 @@ internal sealed class RimLightSettingsView {
         EndIndent(list);
     }
 
-    private static void DrawBloomSection(Listing_Standard list, RimLightSettings settings) {
-        DrawSectionHeader(list, "RimLight_Section_Bloom");
-
+    private static void DrawPostProcessingSection(Listing_Standard list, RimLightSettings settings) {
         list.CheckboxLabeled("RimLight_BloomEnabled".Translate(), ref settings.BloomEnabled);
-        if (!settings.BloomEnabled) {
-            return;
+        if (settings.BloomEnabled && settings.AdvancedMode) {
+            BeginIndent(list);
+            DrawPercentSlider(list, "RimLight_BloomIntensity", ref settings.BloomIntensity, 0f, 2.0f);
+            DrawPercentSlider(list, "RimLight_BloomThreshold", ref settings.BloomThreshold, 0.05f, 1.20f);
+            DrawMultiplierSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.3f, 2.5f);
+            EndIndent(list);
         }
 
-        BeginIndent(list);
-        DrawSlider(list, "RimLight_BloomIntensity", ref settings.BloomIntensity, 0f, 2.0f);
-        DrawSlider(list, "RimLight_BloomThreshold", ref settings.BloomThreshold, 0.05f, 1.20f);
-        DrawSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.30f, 2.50f);
-        EndIndent(list);
-    }
-
-    private static void DrawTonemapSection(Listing_Standard list, RimLightSettings settings) {
-        DrawSectionHeader(list, "RimLight_Section_Tonemap");
-
+        list.Gap();
         list.CheckboxLabeled("RimLight_TonemapEnabled".Translate(), ref settings.TonemapEnabled);
-        if (!settings.TonemapEnabled) {
-            return;
+        if (settings.TonemapEnabled && settings.AdvancedMode) {
+            BeginIndent(list);
+            DrawMultiplierSlider(list, "RimLight_Exposure", ref settings.Exposure, 0.5f, 2.0f);
+            DrawPercentSlider(list, "RimLight_Warmth", ref settings.Warmth, -0.5f, 0.5f, signed: true);
+            DrawPercentSlider(list, "RimLight_Vignette", ref settings.Vignette, 0f, 0.8f);
+            EndIndent(list);
+        }
+    }
+
+    private static void DrawFooter(Rect inRect, RimLightSettings settings) {
+        var buttonY = inRect.yMax - 30f;
+        var buttonWidth = Math.Min(150f, (inRect.width - 12f) * 0.5f);
+
+        if (Widgets.ButtonText(new Rect(inRect.x, buttonY, buttonWidth, 30f), "RimLight_ResetDefaults".Translate())) {
+            settings.ResetDefaults();
         }
 
-        BeginIndent(list);
-        DrawSlider(list, "RimLight_Exposure", ref settings.Exposure, 0.5f, 2.0f);
-        DrawSlider(list, "RimLight_Warmth", ref settings.Warmth, -0.5f, 0.5f, "+0.00;-0.00;0.00");
-        DrawSlider(list, "RimLight_Vignette", ref settings.Vignette, 0f, 0.8f);
-        EndIndent(list);
+#if DEBUG
+        var reloadRect = new Rect(inRect.xMax - buttonWidth, buttonY, buttonWidth, 30f);
+        if (Widgets.ButtonText(reloadRect, "RimLight_ReloadShaders".Translate())) {
+            RimLightPipeline.RequestShaderReload();
+        }
+#endif
     }
 
-    private static void DrawSectionHeader(Listing_Standard list, string translationKey) {
-        Text.Font = GameFont.Medium;
-        list.Label(translationKey.Translate());
-        Text.Font = GameFont.Small;
-        list.Gap(4f);
+    private static void DrawQualitySlider(Listing_Standard list, ref RimLightGiQuality quality) {
+        var qualityLabel = quality switch {
+            RimLightGiQuality.Performance => "RimLight_GiQuality_Performance".Translate(),
+            RimLightGiQuality.Ultra => "RimLight_GiQuality_Ultra".Translate(),
+            _ => "RimLight_GiQuality_Standard".Translate()
+        };
+        list.Label("RimLight_GiQuality".Translate(qualityLabel.Named("VALUE")));
+        var raw = Widgets.HorizontalSlider(
+            list.GetRect(22f),
+            (float)quality,
+            0f,
+            2f,
+            middleAlignment: false,
+            roundTo: 1f);
+        quality = (RimLightGiQuality)Math.Clamp((int)MathF.Round(raw), 0, 2);
+        list.Gap(2f);
     }
 
-    private static void DrawSlider(
+    private static void DrawPercentSlider(
         Listing_Standard list,
         string translationKey,
         ref float value,
         float min,
         float max,
-        string format = "F2") {
-        list.Label(translationKey.Translate(value.ToString(format, CultureInfo.InvariantCulture).Named("VALUE")));
-        value = list.Slider(value, min, max);
+        bool signed = false) {
+        var pct = (int)MathF.Round(value * 100f);
+        var formatted = signed && pct > 0 ? $"+{pct}%" : $"{pct}%";
+        list.Label(translationKey.Translate(formatted.Named("VALUE")));
+        value = Widgets.HorizontalSlider(
+            list.GetRect(22f),
+            value,
+            min,
+            max,
+            middleAlignment: false,
+            roundTo: 0.05f);
+        list.Gap(2f);
+    }
+
+    private static void DrawMultiplierSlider(
+        Listing_Standard list,
+        string translationKey,
+        ref float value,
+        float min,
+        float max) {
+        var formatted = value.ToString("0.0", CultureInfo.InvariantCulture) + "x";
+        list.Label(translationKey.Translate(formatted.Named("VALUE")));
+        value = Widgets.HorizontalSlider(
+            list.GetRect(22f),
+            value,
+            min,
+            max,
+            middleAlignment: false,
+            roundTo: 0.1f);
+        list.Gap(2f);
     }
 
     private static void BeginIndent(Listing_Standard list) {

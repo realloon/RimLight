@@ -2,37 +2,39 @@
 <LanguageData>
 
   <RimLight_Enable>Enable RimLight</RimLight_Enable>
+  <RimLight_AdvancedMode>Advanced mode</RimLight_AdvancedMode>
 
-  <RimLight_Section_Lighting>Lighting</RimLight_Section_Lighting>
-  <RimLight_LightingEnabled>Take over vanilla lighting layer</RimLight_LightingEnabled>
-  <RimLight_SkyLightEnabled>Sky light &amp; roof occlusion</RimLight_SkyLightEnabled>
+  <RimLight_LightingEnabled>Global lighting</RimLight_LightingEnabled>
+  <RimLight_SkyLightEnabled>Celestial lighting</RimLight_SkyLightEnabled>
   <RimLight_SkyLightIntensity>Intensity: {VALUE}</RimLight_SkyLightIntensity>
-  <RimLight_NightDarkness>Night Darkness: {VALUE}</RimLight_NightDarkness>
-  <RimLight_IndoorAmbient>Indoor Ambient: {VALUE}</RimLight_IndoorAmbient>
-  <RimLight_SunShadowsEnabled>Directional sun &amp; moon shadows</RimLight_SunShadowsEnabled>
+  <RimLight_NightDarkness>Night darkness: {VALUE}</RimLight_NightDarkness>
+  <RimLight_IndoorAmbient>Indoor ambient: {VALUE}</RimLight_IndoorAmbient>
+  <RimLight_SunShadowsEnabled>Enhanced shadows</RimLight_SunShadowsEnabled>
   <RimLight_SunShadowStrength>Contrast: {VALUE}</RimLight_SunShadowStrength>
   <RimLight_SunShadowSoftness>Softness: {VALUE}</RimLight_SunShadowSoftness>
-  <RimLight_DawnDuskTint>Warm/Cool Tint: {VALUE}</RimLight_DawnDuskTint>
+  <RimLight_DawnDuskTint>Warm/cool tint: {VALUE}</RimLight_DawnDuskTint>
 
-  <RimLight_PointLightsEnabled>Map point lights</RimLight_PointLightsEnabled>
+  <RimLight_PointLightsEnabled>Map lights</RimLight_PointLightsEnabled>
+  <RimLight_GiQuality>Quality: {VALUE}</RimLight_GiQuality>
+  <RimLight_GiQuality_Performance>Performance</RimLight_GiQuality_Performance>
+  <RimLight_GiQuality_Standard>Balanced</RimLight_GiQuality_Standard>
+  <RimLight_GiQuality_Ultra>Ultra</RimLight_GiQuality_Ultra>
   <RimLight_PointLightIntensity>Intensity: {VALUE}</RimLight_PointLightIntensity>
-  <RimLight_PointLightRadiusScale>Radius Scale: {VALUE}</RimLight_PointLightRadiusScale>
-  <RimLight_IndirectBounce>Indirect Bounce: {VALUE}</RimLight_IndirectBounce>
+  <RimLight_PointLightRadiusScale>Range: {VALUE}</RimLight_PointLightRadiusScale>
+  <RimLight_IndirectBounce>Indirect bounce: {VALUE}</RimLight_IndirectBounce>
   <RimLight_ProjectileLightsEnabled>Dynamic projectile lights</RimLight_ProjectileLightsEnabled>
 
-  <RimLight_Section_Bloom>Bloom</RimLight_Section_Bloom>
-  <RimLight_BloomEnabled>Enable Bloom</RimLight_BloomEnabled>
+  <RimLight_BloomEnabled>Bloom</RimLight_BloomEnabled>
   <RimLight_BloomIntensity>Intensity: {VALUE}</RimLight_BloomIntensity>
   <RimLight_BloomThreshold>Threshold: {VALUE}</RimLight_BloomThreshold>
   <RimLight_BloomRadius>Radius: {VALUE}</RimLight_BloomRadius>
 
-  <RimLight_Section_Tonemap>ACES Tonemapping &amp; Color Grading</RimLight_Section_Tonemap>
-  <RimLight_TonemapEnabled>Enable ACES Tonemapping &amp; Color Grading</RimLight_TonemapEnabled>
+  <RimLight_TonemapEnabled>Tonemapping</RimLight_TonemapEnabled>
   <RimLight_Exposure>Exposure: {VALUE}</RimLight_Exposure>
   <RimLight_Warmth>Warmth: {VALUE}</RimLight_Warmth>
   <RimLight_Vignette>Vignette: {VALUE}</RimLight_Vignette>
 
-  <RimLight_ReloadShaders>Reload Shaders</RimLight_ReloadShaders>
-  <RimLight_ResetDefaults>Reset Defaults</RimLight_ResetDefaults>
+  <RimLight_ReloadShaders>Reload shaders</RimLight_ReloadShaders>
+  <RimLight_ResetDefaults>Reset defaults</RimLight_ResetDefaults>
 
 </LanguageData>
