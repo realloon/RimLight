@@ -119,7 +119,8 @@ vec4 traceInterval(
         t += stepLen;
     }
 
-    return vec4(radiance, exp(-sigmaDecay * segLen));
+    // Fail closed if maxSteps is ever exhausted before reaching segLen so unexplored regions never leak upper-cascade light.
+    return vec4(radiance, t >= segLen - 1e-3 ? exp(-sigmaDecay * segLen) : 0.0);
 }
 
 void main() {
@@ -231,11 +232,12 @@ void main() {
         vec2 endPos = parentWorld + dir * tMax;
 
         // If the Euclidean empty sphere at startPos covers the entire segment, skip ray marching analytically.
+        // 256 steps covers Ultra's 6-cascade c = 4 worst-case corridor (~75.3 tiles / 0.375 fineStep = 201 steps).
         float segLen = length(endPos - startPos);
         vec4 local = segLen < safe0
             ? vec4(0.0, 0.0, 0.0, exp(-sigma * segLen))
             : traceInterval(
-                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 160,
+                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 256,
                 sigma, bounce, prevMeta, prevGiH);
 
         if (local.a > 0.001) {

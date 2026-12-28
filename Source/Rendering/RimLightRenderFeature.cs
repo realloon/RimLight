@@ -30,8 +30,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         float Wetness,
         GpuTextureAllocation? WaterGrid,
         GpuTextureAllocation? WorldGrid,
-        GpuTextureAllocation? WaterOutput,
-        GpuTextureAllocation? GiTex,
+        Texture? WaterOutputTexture,
+        Texture? GiTexture,
         float CamCenterX,
         float CamCenterZ,
         float CamHalfHeight,
@@ -162,8 +162,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         GpuTextureAllocation? emissiveGrid = null;
         GpuTextureAllocation? waterGrid = null;
         GpuTextureAllocation? worldGrid = null;
-        GpuTextureAllocation? waterOutput = null;
-        GpuTextureAllocation? giTex = null;
+        Texture? waterOutputTexture = null;
+        Texture? giTexture = null;
         var waterSheenActive = false;
         var wetnessActive = false;
         var wetness = 0f;
@@ -198,18 +198,20 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                     emissiveGrid = comp.EmissiveGridTexture?.GpuResource;
                 }
 
+                // Defer reading _RimLightGI / _WaterOutputTex GpuResource to CompositeGradePass.Record on the
+                // render thread so water GI sheen always binds the current frame's target (after Feature 0's
+                // RcResolvePass/RcFadePass and any quality/aspect reallocation) with zero 1-frame lag.
                 if (usePointLights &&
                     comp.HasWater &&
                     comp.GiWindowReady &&
                     comp.WaterGridTexture?.GpuResource is { } wgGpu &&
                     GlobalShaderState.TryGetTexture(GiTexPropId, out var gt) &&
-                    gt?.GpuResource is { } gGpu) {
+                    gt != null) {
                     waterSheenActive = true;
                     waterGrid = wgGpu;
-                    giTex = gGpu;
-                    if (GlobalShaderState.TryGetTexture(WaterOutputTexPropId, out var wt) &&
-                        wt?.GpuResource is { } woGpu) {
-                        waterOutput = woGpu;
+                    giTexture = gt;
+                    if (GlobalShaderState.TryGetTexture(WaterOutputTexPropId, out var wt) && wt != null) {
+                        waterOutputTexture = wt;
                     }
                 }
 
@@ -247,8 +249,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             Wetness: wetness,
             WaterGrid: waterGrid,
             WorldGrid: worldGrid,
-            WaterOutput: waterOutput,
-            GiTex: giTex,
+            WaterOutputTexture: waterOutputTexture,
+            GiTexture: giTexture,
             CamCenterX: camCenterX,
             CamCenterZ: camCenterZ,
             CamHalfHeight: camHalfHeight,
@@ -611,10 +613,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
             var sampler = owner._vanillaComposite.Sampler;
             var canSampleSurface = owner._depthSampleableThisFrame && snapshot.CamHalfHeight > 0.01f;
+            var giGpu = snapshot.GiTexture?.GpuResource;
+            var waterOutputGpu = snapshot.WaterOutputTexture?.GpuResource;
             var waterSheen = canSampleSurface
                              && snapshot.WaterSheenActive
                              && snapshot.WaterGrid != null
-                             && snapshot.GiTex != null;
+                             && giGpu != null;
             var wetnessActive = canSampleSurface
                                 && snapshot.WetnessActive
                                 && snapshot.WaterGrid != null
@@ -626,9 +630,9 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             SetInput(0, scene.Color, sampler);
             SetInput(1, owner._upMips[frame, 0]);
             SetInput(2, needsDepth ? scene.DepthSampleView : scene.Color.ImageView, sampler);
-            SetInput(3, waterSheen && snapshot.WaterOutput != null ? snapshot.WaterOutput : scene.Color, sampler);
+            SetInput(3, waterSheen && waterOutputGpu != null ? waterOutputGpu : scene.Color, sampler);
             SetInput(4, needsDepth && snapshot.WaterGrid != null ? snapshot.WaterGrid : scene.Color, sampler);
-            SetInput(5, waterSheen && snapshot.GiTex != null ? snapshot.GiTex : scene.Color, sampler);
+            SetInput(5, waterSheen && giGpu != null ? giGpu : scene.Color, sampler);
             SetInput(6, wetnessActive && snapshot.WorldGrid != null ? snapshot.WorldGrid : scene.Color, sampler);
 
             var push = new CompositePush {
@@ -646,7 +650,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 CamSizeZ = snapshot.CamHalfHeight * 2f,
                 MapWidth = snapshot.MapWidth,
                 MapHeight = snapshot.MapHeight,
-                HasWaterOutput = waterSheen && snapshot.WaterOutput != null ? 1f : 0f,
+                HasWaterOutput = waterSheen && waterOutputGpu != null ? 1f : 0f,
                 Wetness = wetnessActive ? snapshot.Wetness : 0f,
                 GradeShadowR = snapshot.GradeShadowR,
                 GradeShadowG = snapshot.GradeShadowG,

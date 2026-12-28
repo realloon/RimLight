@@ -62,6 +62,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private float _groundWetness;
     private bool _wetnessInitialized;
     private int _snowRefreshTicks;
+    private float _lastTotalSnow;
     private float _skyFadeProgress = 1f;
     private bool _skyFadeStartedThisFrame;
     private bool _fullGridDirty;
@@ -162,9 +163,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _groundWetness = MathF.Max(0f, _groundWetness - 0.00028f);
         }
 
-        if (snowRate > 0.01f && ++_snowRefreshTicks >= 120) {
+        // Poll O(1) SnowGrid.TotalDepth so snowmelt (e.g. warm rain) and manual snow clearing
+        // refresh the wetness mask promptly, not only during active snowfall.
+        if (++_snowRefreshTicks >= 60) {
             _snowRefreshTicks = 0;
-            _waterGridDirty = true;
+            if (MathF.Abs(map.snowGrid.TotalDepth - _lastTotalSnow) > 0.1f) {
+                _waterGridDirty = true;
+            }
         }
     }
 
@@ -738,6 +743,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var terrainGrid = map.terrainGrid;
         var fogGrid = map.fogGrid;
         var snowGrid = map.snowGrid;
+        _lastTotalSnow = snowGrid.TotalDepth;
         var hasWater = false;
 
         for (var i = 0; i < cellCount; i++) {
@@ -761,7 +767,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 hasWater = true;
             } else {
                 _waterDepthRaw[i] = 0;
-                // Deep snow stays dry/matte; constructed floors puddle more smoothly than porous soil
+                // Deep snow stays dry/matte; constructed floors darken slightly less than porous soil
                 _wetSurfaceRaw[i] = snowGrid.GetDepth(map.cellIndices.IndexToCell(i)) > 0.25f
                     ? (byte)0
                     : terrain.natural
