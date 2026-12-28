@@ -2,7 +2,7 @@
 <LanguageData>
 
   <RimLight_Enable>启用 RimLight</RimLight_Enable>
-  <RimLight_AdvancedMode>进阶模式</RimLight_AdvancedMode>
+  <RimLight_AdvancedMode>进阶设置</RimLight_AdvancedMode>
 
   <RimLight_LightingEnabled>全局光照</RimLight_LightingEnabled>
   <RimLight_SkyLightEnabled>天体光照</RimLight_SkyLightEnabled>
