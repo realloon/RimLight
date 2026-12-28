@@ -35,6 +35,11 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         float MapWidth,
         float MapHeight);
 
+    private sealed record FrameWork(
+        RcSnapshot? Rc,
+        bool CaptureFadeSource,
+        float FadeT);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct SeedPush {
         public float OriginX;
@@ -87,6 +92,14 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         public float SpanZ;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FadePush {
+        public float FadeT;
+        public float Pad0;
+        public float Pad1;
+        public float Pad2;
+    }
+
     private readonly IRenderPass[] _passes;
     private readonly RcStampPass _stampPass;
 
@@ -112,11 +125,14 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private RenderTexture[] _rcA = [];
     private RenderTexture[] _rcB = [];
     private RenderTexture[] _giTargets = [];
+    private RenderTexture[] _giDisplayTargets = [];
+    private RenderTexture? _giFadeSource;
     private int _allocatedCascadeW;
     private int _allocatedCascadeH;
 
     private Map? _lastMap;
     private int _lastWorldVersion = -1;
+    private int _lastDoorClosedVersion = -1;
     private int _lastEmissiveVersion = -1;
     private int _lastReloadVersion = -1;
     private int _shaderReloadCount;
@@ -133,6 +149,9 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private bool _hadDynamicLights;
     private int _convergeFrames;
     private int _lastGiFrame = -1;
+    private int _lastDisplayFrame = -1;
+    private float _giFadeProgress = 1f;
+    private bool _fadeDisplayActive;
     private bool _disposed;
 
     public bool IsActive {
@@ -151,7 +170,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             _stampPass,
             new RcJfaPass(this),
             new RcCascadePass(this),
-            new RcResolvePass(this)
+            new RcResolvePass(this),
+            new RcFadePass(this)
         ];
         ShaderHotReloader.ShadersReloaded += OnShadersReloaded;
         GlobalShaderState.SetTexture(GiTexPropId, _giWrapper);
@@ -177,6 +197,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             _hadDynamicLights = false;
             _convergeFrames = 0;
             _lastDynCount = 0;
+            _giFadeProgress = 1f;
+            _fadeDisplayActive = false;
             return null;
         }
 
@@ -205,6 +227,21 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                            || MathF.Abs(s.PointLightRadiusScale - _lastRadiusScale) > 0.0001f
                            || _lastReloadVersion != reloadVersion;
 
+        var captureFadeSource = false;
+        if (mapChanged || aspectChanged) {
+            _giFadeProgress = 1f;
+            _fadeDisplayActive = false;
+            _lastDoorClosedVersion = comp.DoorClosedVersion;
+        } else if (_lastDoorClosedVersion != comp.DoorClosedVersion) {
+            _lastDoorClosedVersion = comp.DoorClosedVersion;
+            if (_hasPrevGi) {
+                _giFadeProgress = 0f;
+                _fadeDisplayActive = true;
+                captureFadeSource = true;
+            }
+        }
+
+        var paused = Find.TickManager.Paused;
         var dynCount = comp.DynamicLightCount;
         // Converge 4 frames on static changes so 1-bounce indirect wall reflection settles before sleeping at 0 ms;
         // re-evaluate every render frame while projectiles move (RimWorld interpolates ExactPosition per frame, so
@@ -214,7 +251,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         }
 
         if (dynCount > 0) {
-            if (!Find.TickManager.Paused || dynCount != _lastDynCount) {
+            if (!paused || dynCount != _lastDynCount) {
                 _convergeFrames = Math.Max(_convergeFrames, 1);
             }
 
@@ -226,9 +263,30 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
 
         _lastDynCount = dynCount;
 
-        // Reuse the cached self-describing GPU GI target when steady (0.00 ms GPU cost, 0 bytes allocated).
+        if (!captureFadeSource && _giFadeProgress < 1f && !paused) {
+            var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
+            var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
+            _giFadeProgress = MathF.Min(1f, _giFadeProgress + dt * rate / RimLightMapComponent.DoorFadeDurationSec);
+        }
+
+        var fadeT = _giFadeProgress >= 1f
+            ? 1f
+            : _giFadeProgress * _giFadeProgress * (3f - 2f * _giFadeProgress);
+
+        // Reuse the cached GPU GI target when steady (or paused mid-fade with nothing changing: 0.00 ms GPU, 0 alloc).
         if (_convergeFrames <= 0) {
-            return null;
+            if (!_fadeDisplayActive) {
+                return null;
+            }
+
+            if (fadeT >= 1f) {
+                _fadeDisplayActive = false;
+                return new FrameWork(null, CaptureFadeSource: false, FadeT: 1f);
+            }
+
+            return paused && !captureFadeSource
+                ? null
+                : new FrameWork(null, captureFadeSource, fadeT);
         }
 
         _convergeFrames--;
@@ -262,7 +320,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         var majorTex = Math.Max(cascadeW, cascadeH);
         var numCascades = majorTex <= 256 ? 4 : majorTex >= 1024 ? 6 : 5;
         var jfaMaxJump = majorTex <= 256 ? 8 : majorTex >= 1024 ? 32 : 16;
-        return new RcSnapshot(
+        var rcSnap = new RcSnapshot(
             worldGpu,
             emissiveGpu,
             staging,
@@ -279,6 +337,12 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             sigmaDecay,
             map.Size.x,
             map.Size.z);
+
+        if (fadeT >= 1f) {
+            _fadeDisplayActive = false;
+        }
+
+        return new FrameWork(rcSnap, captureFadeSource, fadeT);
     }
 
     public void OnRenderTargetRebuilt(IRenderTarget renderTarget) {
@@ -308,12 +372,15 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private void ResetState() {
         _lastMap = null;
         _lastWorldVersion = -1;
+        _lastDoorClosedVersion = -1;
         _lastEmissiveVersion = -1;
         _lastReloadVersion = -1;
         _lastDynCount = 0;
         _hasPrevGi = false;
         _hadDynamicLights = false;
         _convergeFrames = 0;
+        _giFadeProgress = 1f;
+        _fadeDisplayActive = false;
     }
 
     private void EnsureTargets(in FrameContext ctx, int cascadeW, int cascadeH) {
@@ -345,6 +412,14 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _rcA = new RenderTexture[framesInFlight];
         _rcB = new RenderTexture[framesInFlight];
         _giTargets = new RenderTexture[framesInFlight];
+        _giDisplayTargets = new RenderTexture[framesInFlight];
+        _giFadeSource = new RenderTexture(
+            giW,
+            giH + 1,
+            VkFormat.R16G16B16A16SFloat,
+            filter: RenderTextureFilter.Bilinear,
+            wrap: RenderTextureWrap.Clamp,
+            name: "RimLightGIFadeSource");
 
         for (var f = 0; f < framesInFlight; f++) {
             _sceneTex[f] = new RenderTexture(
@@ -398,6 +473,14 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 filter: RenderTextureFilter.Bilinear,
                 wrap: RenderTextureWrap.Clamp,
                 name: $"RimLightGI_{f}");
+
+            _giDisplayTargets[f] = new RenderTexture(
+                giW,
+                giH + 1,
+                VkFormat.R16G16B16A16SFloat,
+                filter: RenderTextureFilter.Bilinear,
+                wrap: RenderTextureWrap.Clamp,
+                name: $"RimLightGIDisplay_{f}");
         }
     }
 
@@ -428,6 +511,13 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             rt.Dispose();
         }
 
+        foreach (var rt in _giDisplayTargets) {
+            rt.Dispose();
+        }
+
+        _giFadeSource?.Dispose();
+        _giFadeSource = null;
+
         _sceneTex = [];
         _jfaA = [];
         _jfaB = [];
@@ -435,9 +525,11 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _rcA = [];
         _rcB = [];
         _giTargets = [];
+        _giDisplayTargets = [];
         _allocatedCascadeW = 0;
         _allocatedCascadeH = 0;
         _lastGiFrame = -1;
+        _lastDisplayFrame = -1;
     }
 
     private sealed class RcSeedPass(RimLightRadianceFeature owner)
@@ -448,7 +540,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<SeedPush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
-            if (featurePayload is not RcSnapshot snap) {
+            if (featurePayload is not FrameWork { Rc: { } snap }) {
                 return;
             }
 
@@ -514,7 +606,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         public bool PreBackbuffer => true;
 
         public void Record(in FrameContext ctx, object? featurePayload) {
-            if (_disposed || featurePayload is not RcSnapshot snap || snap.DynEmitterCount <= 0) {
+            if (_disposed || featurePayload is not FrameWork { Rc: { } snap } || snap.DynEmitterCount <= 0) {
                 return;
             }
 
@@ -798,7 +890,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             maxPassesPerFrame: MaxJfaPasses) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not RcSnapshot snap || (uint)frame >= (uint)owner._jfaA.Length) {
+            if (featurePayload is not FrameWork { Rc: { } snap } || (uint)frame >= (uint)owner._jfaA.Length) {
                 return;
             }
 
@@ -843,7 +935,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             maxPassesPerFrame: MaxCascades) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not RcSnapshot snap || (uint)frame >= (uint)owner._sceneTex.Length) {
+            if (featurePayload is not FrameWork { Rc: { } snap } || (uint)frame >= (uint)owner._sceneTex.Length) {
                 return;
             }
 
@@ -895,7 +987,23 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             pushConstantSize: Marshal.SizeOf<ResolvePush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not RcSnapshot snap || (uint)frame >= (uint)owner._giTargets.Length) {
+            if (featurePayload is not FrameWork work || (uint)frame >= (uint)owner._giTargets.Length) {
+                return;
+            }
+
+            // Capture the previously displayed GI into _giFadeSource via pointer swap (zero GPU copy)
+            // before overwriting _giTargets[frame]; preserves partial fade if a second door closes mid-fade.
+            if (work.CaptureFadeSource && owner._giFadeSource != null) {
+                if ((uint)owner._lastDisplayFrame < (uint)owner._giDisplayTargets.Length) {
+                    (owner._giFadeSource, owner._giDisplayTargets[owner._lastDisplayFrame]) =
+                        (owner._giDisplayTargets[owner._lastDisplayFrame], owner._giFadeSource);
+                } else if ((uint)owner._lastGiFrame < (uint)owner._giTargets.Length) {
+                    (owner._giFadeSource, owner._giTargets[owner._lastGiFrame]) =
+                        (owner._giTargets[owner._lastGiFrame], owner._giFadeSource);
+                }
+            }
+
+            if (work.Rc is not { } snap) {
                 return;
             }
 
@@ -912,8 +1020,52 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             Output = giTarget;
             base.Record(in ctx, featurePayload);
 
-            owner._giWrapper.GpuResource = giTarget.Color;
             owner._lastGiFrame = frame;
+            if (work.FadeT >= 1f) {
+                owner._giWrapper.GpuResource = giTarget.Color;
+                owner._lastDisplayFrame = -1;
+            }
+        }
+    }
+
+    // Lightweight GI-only fade pass run briefly (~0.24s) after a door closes inside the GI window.
+    // Blends downward from the frozen pre-close GI into the converged closed-door GI without re-running RC.
+    private sealed class RcFadePass(RimLightRadianceFeature owner)
+        : PostEffectPass(
+            "RimLightRcFade",
+            "RimLightRcFade.frag.glsl",
+            [0, 1],
+            BlendState.Opaque,
+            pushConstantSize: Marshal.SizeOf<FadePush>()) {
+        public override void Record(in FrameContext ctx, object? featurePayload) {
+            var frame = ctx.SubmissionFrameIndex;
+            if (featurePayload is not FrameWork work || (uint)frame >= (uint)owner._giDisplayTargets.Length) {
+                return;
+            }
+
+            if (work.FadeT >= 1f) {
+                if ((uint)owner._lastGiFrame < (uint)owner._giTargets.Length) {
+                    owner._giWrapper.GpuResource = owner._giTargets[owner._lastGiFrame].Color;
+                }
+
+                owner._lastDisplayFrame = -1;
+                return;
+            }
+
+            if ((uint)owner._lastGiFrame >= (uint)owner._giTargets.Length || owner._giFadeSource == null) {
+                return;
+            }
+
+            var displayTarget = owner._giDisplayTargets[frame];
+            SetInput(0, owner._giTargets[owner._lastGiFrame]);
+            SetInput(1, owner._giFadeSource);
+            var push = new FadePush { FadeT = work.FadeT };
+            SetPushConstants(in push);
+            Output = displayTarget;
+            base.Record(in ctx, featurePayload);
+
+            owner._giWrapper.GpuResource = displayTarget.Color;
+            owner._lastDisplayFrame = frame;
         }
     }
 }

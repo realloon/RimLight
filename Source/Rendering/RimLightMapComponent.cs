@@ -31,11 +31,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private const float SkyCardinalDecay = 0.80f;
 
     private const float SkyDiagonalDecay = 0.70f;
+    internal const float DoorFadeDurationSec = 0.24f;
 
     // Late-game multi-Centipede charge blaster bursts easily exceed 16-64 simultaneous projectiles.
     internal const int MaxDynamicLights = 256;
 
     private static readonly int WorldGridPropId = ShaderPropertyId.GetOrCreate("_RimLightWorldGrid");
+    private static readonly int PrevWorldGridPropId = ShaderPropertyId.GetOrCreate("_RimLightPrevWorldGrid");
     private static readonly int DistGridPropId = ShaderPropertyId.GetOrCreate("_RimLightDistGrid");
     private static readonly int LightingPropId = ShaderPropertyId.GetOrCreate("_RimLightLighting");
     private static readonly int EnvPropId = ShaderPropertyId.GetOrCreate("_RimLightEnv");
@@ -48,11 +50,15 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         AccessTools.FieldRefAccess<GlowGrid, NativeList<GlowLight>>("lights");
 
     private static Texture2D? _boundGridTexture;
+    private static Texture2D? _boundPrevGridTexture;
     private static Texture2D? _boundDistTexture;
 
     private Texture2D? _gridTexture;
+    private Texture2D? _prevGridTexture;
     private Texture2D? _distTexture;
     private Texture2D? _emissiveTexture;
+    private float _skyFadeProgress = 1f;
+    private bool _skyFadeStartedThisFrame;
     private bool _fullGridDirty;
     private bool _hasFullDirtyBounds;
     private int _fullDirtyMinX;
@@ -85,6 +91,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     internal ReadOnlySpan<ProjectileLightGpu> ActiveDynamicLights => _dynamicLights.AsSpan(0, DynamicLightCount);
     internal int DynamicLightCount { get; private set; }
     internal int WorldGridVersion { get; private set; }
+    internal int DoorClosedVersion { get; private set; }
     internal int EmissiveGridVersion { get; private set; }
     internal float GiOriginX { get; private set; }
     internal float GiOriginZ { get; private set; }
@@ -191,6 +198,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _pixels[i] = new Color32(r, g, b, a);
         }
 
+        _skyFadeProgress = 1f;
+        _skyFadeStartedThisFrame = false;
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
         RebuildDistGrid(width, height, cellCount);
@@ -213,6 +222,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         var anyChanged = false;
         var anyInGiWindow = false;
+        var anyDoorClosed = false;
+        var anyDoorClosedInGiWindow = false;
         var needsDistRebuild = false;
         var hasSkyDirty = false;
         var skyMinX = width;
@@ -245,9 +256,17 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 continue;
             }
 
+            var closedNow = !_blockLight[idx] && newBlock;
             anyChanged = true;
+            if (closedNow) {
+                anyDoorClosed = true;
+            }
+
             if (IntersectsGiWindow(x, z, x, z)) {
                 anyInGiWindow = true;
+                if (closedNow) {
+                    anyDoorClosedInGiWindow = true;
+                }
             }
 
             _blockLight[idx] = newBlock;
@@ -305,6 +324,14 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             SmoothSkyLightRegion(sMinX, sMinZ, sMaxX, sMaxZ, width, height, updatePixels: true);
         }
 
+        // Double-buffer swap on exterior door close preserves the pre-close sky spill in _prevGridTexture
+        // with zero extra Texture2D.Apply() calls so LightOverlay can fade the doorway beam out smoothly.
+        if (anyDoorClosed && hasSkyDirty && _prevGridTexture != null) {
+            (_prevGridTexture, _gridTexture) = (_gridTexture, _prevGridTexture);
+            _skyFadeProgress = 0f;
+            _skyFadeStartedThisFrame = true;
+        }
+
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
 
@@ -314,6 +341,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         if (anyInGiWindow) {
             WorldGridVersion++;
+        }
+
+        if (anyDoorClosedInGiWindow) {
+            DoorClosedVersion++;
         }
     }
 
@@ -524,6 +555,22 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _boundGridTexture = _gridTexture;
         }
 
+        if (_skyFadeStartedThisFrame) {
+            _skyFadeStartedThisFrame = false;
+        } else if (_skyFadeProgress < 1f && !Find.TickManager.Paused) {
+            var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
+            var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
+            _skyFadeProgress = MathF.Min(1f, _skyFadeProgress + dt * rate / DoorFadeDurationSec);
+        }
+
+        var prevGridToBind = _skyFadeProgress < 1f && _prevGridTexture?.GpuResource != null
+            ? _prevGridTexture
+            : _gridTexture;
+        if (_boundPrevGridTexture != prevGridToBind) {
+            GlobalShaderState.SetTexture(PrevWorldGridPropId, prevGridToBind);
+            _boundPrevGridTexture = prevGridToBind;
+        }
+
         if (useRc) {
             UpdateEmissiveGrid(s.PointLightRadiusScale);
             if (s.ProjectileLightsEnabled) {
@@ -545,9 +592,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _boundDistTexture = _distTexture;
         }
 
+        var skyFadeT = _skyFadeProgress >= 1f
+            ? 1f
+            : _skyFadeProgress * _skyFadeProgress * (3f - 2f * _skyFadeProgress);
+
         GlobalShaderState.SetVector(LightingPropId,
             new Vector4(takeover ? 1f : 0f, s.SkyLightEnabled ? 1f : 0f, s.SkyLightIntensity, s.NightDarkness));
-        GlobalShaderState.SetVector(EnvPropId, new Vector4(s.IndoorAmbient, map.skyManager.CurSkyGlow, 0f, 0f));
+        GlobalShaderState.SetVector(EnvPropId, new Vector4(s.IndoorAmbient, map.skyManager.CurSkyGlow, skyFadeT, 0f));
         GlobalShaderState.SetVector(PointPropId, new Vector4(
             useRc ? 1f : 0f,
             s.PointLightIntensity,
@@ -1052,6 +1103,17 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             wrapMode = TextureWrapMode.Clamp
         };
 
+        _prevGridTexture = new Texture2D(
+            width,
+            height,
+            LoadedTextureFormat.Rgba32,
+            mipChain: false,
+            linear: true) {
+            Name = "RimLightPrevWorldGrid",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp
+        };
+
         _distTexture = new Texture2D(
             width,
             height,
@@ -1097,9 +1159,32 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 _boundGridTexture = null;
             }
 
+            if (_boundPrevGridTexture == _gridTexture) {
+                GlobalShaderState.SetTexture(PrevWorldGridPropId, Texture2D.whiteTexture);
+                _boundPrevGridTexture = null;
+            }
+
             _gridTexture.Dispose();
             _gridTexture = null;
         }
+
+        if (_prevGridTexture != null) {
+            if (_boundGridTexture == _prevGridTexture) {
+                GlobalShaderState.SetTexture(WorldGridPropId, Texture2D.whiteTexture);
+                _boundGridTexture = null;
+            }
+
+            if (_boundPrevGridTexture == _prevGridTexture) {
+                GlobalShaderState.SetTexture(PrevWorldGridPropId, Texture2D.whiteTexture);
+                _boundPrevGridTexture = null;
+            }
+
+            _prevGridTexture.Dispose();
+            _prevGridTexture = null;
+        }
+
+        _skyFadeProgress = 1f;
+        _skyFadeStartedThisFrame = false;
 
         if (_distTexture != null) {
             if (_boundDistTexture == _distTexture) {

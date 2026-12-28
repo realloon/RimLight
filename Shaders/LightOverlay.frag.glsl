@@ -8,7 +8,7 @@ layout(location = 0) out vec4 outColor;
 layout(set = 2, binding = 0) uniform MaterialUniforms {
     vec4 _Color;            // @color @default = vec4(1.0, 1.0, 1.0, 1.0) - vanilla sky color from SkyManager
     vec4 _RimLightLighting; // global: x = takeoverEnabled, y = skyEnabled, z = skyIntensity, w = nightDarkness
-    vec4 _RimLightEnv;      // global: x = indoorAmbient, y = curSkyGlow, z = unused, w = unused
+    vec4 _RimLightEnv;      // global: x = indoorAmbient, y = curSkyGlow, z = skyDoorFadeT (1.0 at rest), w = unused
     vec4 _RimLightPoint;    // global: x = pointEnabled, y = pointIntensity, z = radiusScale, w = hasActiveEmitters
     vec4 _RimLightSun;      // global: xy = castVec (world XZ), z = sunShadowsEnabled, w = effectiveShadowStrength
     vec4 _RimLightSunStyle; // global: x = shadowContrast, y = shadowSoftness, z = dawnDuskTint, w = celestialSunGlow
@@ -24,11 +24,28 @@ layout(set = 2, binding = 2) uniform sampler2D _RimLightDistGrid;
 // HDR world-space 2D GI irradiance resolved from unified Radiance Cascades (aspect-matched: 256x128 / 256x256 / 128x256)
 layout(set = 2, binding = 3) uniform sampler2D _RimLightGI;
 
+// Previous world grid snapshot swapped in on exterior door close for smooth sky-spill fade-out (skipped when fadeT >= 1.0)
+layout(set = 2, binding = 4) uniform sampler2D _RimLightPrevWorldGrid;
+
 vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
         return vec4(1.0, 0.0, 1.0, 0.0);
     }
     return texelFetch(_RimLightWorldGrid, cell, 0);
+}
+
+vec4 fetchSkyCell(ivec2 cell, ivec2 mapSize) {
+    vec4 d = fetchCell(cell, mapSize);
+    float fadeT = u._RimLightEnv.z;
+    if (fadeT < 0.999 && cell.x >= 0 && cell.y >= 0 && cell.x < mapSize.x && cell.y < mapSize.y) {
+        vec4 prev = texelFetch(_RimLightPrevWorldGrid, cell, 0);
+        // Only fade downward when an exterior door closes; opening doors brighten immediately.
+        d.b = max(d.b, mix(prev.b, d.b, fadeT));
+        if (d.g > 0.5 && d.g < 0.85 && prev.g < 0.5) {
+            d.r = max(d.r, mix(prev.b, d.r, fadeT));
+        }
+    }
+    return d;
 }
 
 float fetchCasterSafeDist(ivec2 cell, ivec2 mapSize) {
@@ -41,16 +58,16 @@ float fetchCasterSafeDist(ivec2 cell, ivec2 mapSize) {
 // Returns x = wall-aware interpolated sky visibility, yz = wall-aware gradient pointing toward open sky
 vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
     ivec2 selfCell = ivec2(floor(worldXZ));
-    vec4 selfData = fetchCell(selfCell, mapSize);
+    vec4 selfData = fetchSkyCell(selfCell, mapSize);
 
     vec2 p = worldXZ - 0.5;
     ivec2 c0 = ivec2(floor(p));
     vec2 f = fract(p);
 
-    vec4 d00 = fetchCell(c0 + ivec2(0, 0), mapSize);
-    vec4 d10 = fetchCell(c0 + ivec2(1, 0), mapSize);
-    vec4 d01 = fetchCell(c0 + ivec2(0, 1), mapSize);
-    vec4 d11 = fetchCell(c0 + ivec2(1, 1), mapSize);
+    vec4 d00 = fetchSkyCell(c0 + ivec2(0, 0), mapSize);
+    vec4 d10 = fetchSkyCell(c0 + ivec2(1, 0), mapSize);
+    vec4 d01 = fetchSkyCell(c0 + ivec2(0, 1), mapSize);
+    vec4 d11 = fetchSkyCell(c0 + ivec2(1, 1), mapSize);
 
     // For solid walls/rocks, interpolate from the cell center toward each edge/corner using the
     // minimum of adjacent sky values (matching vanilla SectionLayer_LightingOverlay vertex rules).
@@ -337,8 +354,9 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
     if (!isWall) {
         gi = sampleAirGI(worldXZ, giOrigin, invSpan, giH);
     } else if (isClosedDoor) {
-        // Closed doors are thin panels rather than thick roofed wall caps: keep the entire door softly readable
-        // across both sides with a natural gradient toward the lit room, while still blocking 100% of light behind it.
+        // Closed doors sit between a thick wall cap and open air: keep the lit half full-strength and
+        // smoothly fade the opposite half down to the dark side's GI (double smoothstep compensates for
+        // linear-to-sRGB gamma lift) so the door stays readable without glowing through its outer edge.
         vec2 uLocal = fract(worldXZ);
         ivec2 cS = cell + ivec2(0, -1);
         ivec2 cN = cell + ivec2(0, 1);
@@ -356,12 +374,14 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
         vec3 giE = openE ? sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
 
         if (openN || openS) {
-            vec3 vert = mix(giS, giN, uLocal.y) * 0.55 + max(giN, giS) * 0.45;
-            gi = max(gi, vert);
+            float s = smoothstep(0.0, 1.0, uLocal.y);
+            float t = s * s * (3.0 - 2.0 * s);
+            gi = max(gi, mix(giS, giN, t));
         }
         if (openE || openW) {
-            vec3 horiz = mix(giW, giE, uLocal.x) * 0.55 + max(giE, giW) * 0.45;
-            gi = max(gi, horiz);
+            float s = smoothstep(0.0, 1.0, uLocal.x);
+            float t = s * s * (3.0 - 2.0 * s);
+            gi = max(gi, mix(giW, giE, t));
         }
     } else {
         // Illuminate only the wall faces/inner corners actually facing lit open air,
