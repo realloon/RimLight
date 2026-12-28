@@ -194,43 +194,38 @@ float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 c
     }
 
     float castLen = length(castVec);
+    // Cap diskRadius below 0.5 tiles so the axis-aligned [-r, +r]^2 bounding box (<= 0.90 tiles) is strictly
+    // narrower than a 1x1 grid caster, keeping the 4-corner early-out exact on every wall corner and 1-tile pillar.
+    float diskRadius = min(castLen * softness * 0.065, 0.45);
     float targetCasterSafeDist = fetchCasterSafeDist(ivec2(floor(worldXZ)), mapSize);
-    if (targetCasterSafeDist > castLen * (1.0 - selfHeight) + 0.25) {
+    if (targetCasterSafeDist > (castLen + diskRadius * 1.42) * (1.0 - selfHeight) + 0.25) {
         return 1.0;
     }
 
-    if (softness <= 0.001) {
+    if (diskRadius <= 0.001) {
         return traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
     }
 
-    // Angular penumbra sampling: trace outer bounds first and skip intermediate rays outside penumbra edges
-    float maxAngle = softness * 0.075;
-    float cMax = cos(maxAngle);
-    float sMax = sin(maxAngle);
-    vec2 castNeg = vec2(castVec.x * cMax + castVec.y * sMax, -castVec.x * sMax + castVec.y * cMax);
-    vec2 castPos = vec2(castVec.x * cMax - castVec.y * sMax,  castVec.x * sMax + castVec.y * cMax);
-
-    float vNeg = traceSunShadowRay(worldXZ, castNeg, selfHeight, mapSize);
-    float vPos = traceSunShadowRay(worldXZ, castPos, selfHeight, mapSize);
-    if (vNeg == vPos && castLen <= 5.0) {
-        return vNeg;
+    // 2D sun-disk penumbra: a 1D angular fan only smears perpendicular to castVec and splits 90-degree
+    // shadow corners into offset notches. Test the 4 axis-aligned bounding-box corners first so umbra and
+    // fully sunlit pixels early-out in 4 rays, then integrate a 16-tap Vogel disk on true penumbra edges.
+    float vSW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius, -diskRadius), selfHeight, mapSize);
+    float vSE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius, -diskRadius), selfHeight, mapSize);
+    float vNW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius,  diskRadius), selfHeight, mapSize);
+    float vNE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius,  diskRadius), selfHeight, mapSize);
+    if (vSW == vSE && vSW == vNW && vSW == vNE) {
+        return vSW;
     }
 
-    float vMid = traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
-    if (vNeg == vPos && vMid == vNeg) {
-        return vNeg;
+    const int sampleCount = 16;
+    const float goldenAngle = 2.39996323;
+    float sum = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+        float r = diskRadius * sqrt((float(i) + 0.5) / float(sampleCount));
+        float a = float(i) * goldenAngle;
+        sum += traceSunShadowRay(worldXZ, castVec + vec2(cos(a), sin(a)) * r, selfHeight, mapSize);
     }
-
-    float cHalf = cos(maxAngle * 0.5);
-    float sHalf = sin(maxAngle * 0.5);
-    vec2 castNegHalf = vec2(castVec.x * cHalf + castVec.y * sHalf, -castVec.x * sHalf + castVec.y * cHalf);
-    vec2 castPosHalf = vec2(castVec.x * cHalf - castVec.y * sHalf,  castVec.x * sHalf + castVec.y * cHalf);
-
-    return vNeg * 0.15
-         + traceSunShadowRay(worldXZ, castNegHalf, selfHeight, mapSize) * 0.22
-         + vMid * 0.26
-         + traceSunShadowRay(worldXZ, castPosHalf, selfHeight, mapSize) * 0.22
-         + vPos * 0.15;
+    return sum / float(sampleCount);
 }
 
 vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
