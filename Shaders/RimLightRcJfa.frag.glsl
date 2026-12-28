@@ -7,6 +7,7 @@ layout(set = 0, binding = 0) uniform sampler2D _SrcTex;
 
 // x = jumpStep (0 = seed init from 4x larger _SceneTex, >0 = JFA jump step on JFA grid)
 // y = isFinalPass (1.0 on step == 1 to write safe Euclidean distance in scene-texel units into .r)
+// z = fallbackSafeTexels (proven Chebyshev clearance (2*maxJump - 1)*4 - 8 when no seed is within reach)
 layout(push_constant) uniform Push {
     vec4 params;
 } pc;
@@ -56,8 +57,8 @@ void main() {
     if (pc.params.y > 0.5) {
         // Conservative Euclidean lower bound in scene-texel units:
         // - center distance * 4 - 8.0 covers sub-block worst-case (4*sqrt(2) ~= 5.66) plus JFA Voronoi margin.
-        // - if no seed was found within the 16..1 jump reach (31 blocks), guaranteed clearance is at least 31*4 - 8 = 116 texels.
-        float safeTexels = bestSeed.x >= 0.0 ? max(sqrt(bestDistSq) * 4.0 - 8.0, 0.0) : 116.0;
+        // - if no seed was found within jump reach, fall back to the proven clearance pc.params.z.
+        float safeTexels = bestSeed.x >= 0.0 ? max(sqrt(bestDistSq) * 4.0 - 8.0, 0.0) : pc.params.z;
         outColor = vec4(safeTexels, 0.0, 0.0, 0.0);
         return;
     }

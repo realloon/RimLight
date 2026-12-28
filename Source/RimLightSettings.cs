@@ -2,8 +2,15 @@ using Verse;
 
 namespace RimLight;
 
+public enum RimLightGiQuality {
+    Performance = 0,
+    Standard = 1,
+    Ultra = 2
+}
+
 public sealed class RimLightSettings : ModSettings {
     private const bool DefaultEnabled = true;
+    private const bool DefaultAdvancedMode = false;
 
     private const bool DefaultLightingEnabled = true;
     private const bool DefaultSkyLightEnabled = true;
@@ -17,6 +24,7 @@ public sealed class RimLightSettings : ModSettings {
     private const float DefaultDawnDuskTint = 0.80f;
 
     private const bool DefaultPointLightsEnabled = true;
+    private const RimLightGiQuality DefaultGiQuality = RimLightGiQuality.Standard;
     private const float DefaultPointLightIntensity = 1.25f;
     private const float DefaultPointLightRadiusScale = 1.00f;
     private const float DefaultIndirectBounce = 0.35f;
@@ -29,10 +37,11 @@ public sealed class RimLightSettings : ModSettings {
 
     private const bool DefaultTonemapEnabled = true;
     private const float DefaultExposure = 1.10f;
-    private const float DefaultWarmth = 0.06f;
+    private const float DefaultWarmth = 0.05f;
     private const float DefaultVignette = 0.25f;
 
     public bool Enabled = DefaultEnabled;
+    public bool AdvancedMode = DefaultAdvancedMode;
 
     public bool LightingEnabled = DefaultLightingEnabled;
     public bool SkyLightEnabled = DefaultSkyLightEnabled;
@@ -46,6 +55,7 @@ public sealed class RimLightSettings : ModSettings {
     public float DawnDuskTint = DefaultDawnDuskTint;
 
     public bool PointLightsEnabled = DefaultPointLightsEnabled;
+    public RimLightGiQuality GiQuality = DefaultGiQuality;
     public float PointLightIntensity = DefaultPointLightIntensity;
     public float PointLightRadiusScale = DefaultPointLightRadiusScale;
     public float IndirectBounce = DefaultIndirectBounce;
@@ -76,6 +86,7 @@ public sealed class RimLightSettings : ModSettings {
         DawnDuskTint = DefaultDawnDuskTint;
 
         PointLightsEnabled = DefaultPointLightsEnabled;
+        GiQuality = DefaultGiQuality;
         PointLightIntensity = DefaultPointLightIntensity;
         PointLightRadiusScale = DefaultPointLightRadiusScale;
         IndirectBounce = DefaultIndirectBounce;
@@ -94,6 +105,7 @@ public sealed class RimLightSettings : ModSettings {
 
     public override void ExposeData() {
         Scribe_Values.Look(ref Enabled, nameof(Enabled), DefaultEnabled);
+        Scribe_Values.Look(ref AdvancedMode, nameof(AdvancedMode));
 
         Scribe_Values.Look(ref LightingEnabled, nameof(LightingEnabled), DefaultLightingEnabled);
         Scribe_Values.Look(ref SkyLightEnabled, nameof(SkyLightEnabled), DefaultSkyLightEnabled);
@@ -107,6 +119,7 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref DawnDuskTint, nameof(DawnDuskTint), DefaultDawnDuskTint);
 
         Scribe_Values.Look(ref PointLightsEnabled, nameof(PointLightsEnabled), DefaultPointLightsEnabled);
+        Scribe_Values.Look(ref GiQuality, nameof(GiQuality), DefaultGiQuality);
         Scribe_Values.Look(ref PointLightIntensity, nameof(PointLightIntensity), DefaultPointLightIntensity);
         Scribe_Values.Look(ref PointLightRadiusScale, nameof(PointLightRadiusScale), DefaultPointLightRadiusScale);
         Scribe_Values.Look(ref IndirectBounce, nameof(IndirectBounce), DefaultIndirectBounce);

@@ -11,6 +11,8 @@ layout(set = 0, binding = 1) uniform sampler2D _SceneSdf;
 layout(set = 0, binding = 2) uniform sampler2D _ParentCascade;
 // Previous frame's self-describing resolved GI texture (giW x (giH + 1), row giH stores vec4(originXZ, spanXZ))
 layout(set = 0, binding = 3) uniform sampler2D _PrevGI;
+// Exact 1-tile map grid (.g > 0.5 = solid wall/closed door) for zero-bias wall occlusion across all zoom/quality tiers
+layout(set = 0, binding = 4) uniform sampler2D _WorldGrid;
 
 layout(push_constant) uniform Push {
     vec4 current; // xy = originXZ, zw = spanTilesXZ
@@ -18,6 +20,14 @@ layout(push_constant) uniform Push {
 } pc;
 
 const float TWO_PI = 6.28318530718;
+
+bool isWallWorld(vec2 worldPos, ivec2 mapSize) {
+    ivec2 cell = ivec2(floor(worldPos));
+    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
+        return false;
+    }
+    return texelFetch(_WorldGrid, cell, 0).g > 0.5;
+}
 
 vec4 fetchSceneWorld(vec2 worldPos, vec2 originXZ, vec2 invSpan, ivec2 cascadeSize) {
     vec2 uv = (worldPos - originXZ) * invSpan;
@@ -37,6 +47,7 @@ vec4 traceInterval(
     vec2 invSpan,
     ivec2 cascadeSize,
     ivec2 jfaSize,
+    ivec2 mapSize,
     float texelWorld,
     float fineStep,
     int maxSteps,
@@ -83,9 +94,8 @@ vec4 traceInterval(
 
         float stepLen = min(fineStep, segLen - t);
         vec2 samplePos = startWorld + rayDir * (t + stepLen * 0.5);
-        vec4 sc = fetchSceneWorld(samplePos, originXZ, invSpan, cascadeSize);
 
-        if (sc.a > 0.5) {
+        if (isWallWorld(samplePos, mapSize)) {
             // Single-sided wall bounce: sample previous frame's self-describing GI on the facing open-air side
             // so indirect color bleeding never leaks across closed 1-tile walls.
             if (bounceStrength > 0.001 && prevMeta.z >= 4.0 && prevMeta.w >= 4.0) {
@@ -100,6 +110,7 @@ vec4 traceInterval(
             return vec4(radiance, 0.0);
         }
 
+        vec4 sc = fetchSceneWorld(samplePos, originXZ, invSpan, cascadeSize);
         if (dot(sc.rgb, sc.rgb) > 1e-8) {
             radiance += exp(-sigmaDecay * t) * sc.rgb * stepLen;
         }
@@ -114,6 +125,7 @@ vec4 traceInterval(
 void main() {
     ivec2 cascadeSize = textureSize(_SceneTex, 0);
     ivec2 jfaSize = textureSize(_SceneSdf, 0);
+    ivec2 mapSize = textureSize(_WorldGrid, 0);
 
     int c = int(pc.params.w + 0.5);
     int dirSide = 1 << (c + 1);
@@ -133,8 +145,8 @@ void main() {
 
     vec2 probeWorld = originXZ + ((vec2(probeCoord) + 0.5) / vec2(probeSide)) * spanTiles;
 
-    // Probes strictly inside solid walls carry no open-air radiance
-    if (fetchSceneWorld(probeWorld, originXZ, invSpan, cascadeSize).a > 0.5) {
+    // Exact 1-tile wall test at probeWorld (avoids +0.5-texel NE shift from quantized _SceneTex lookup)
+    if (isWallWorld(probeWorld, mapSize)) {
         outColor = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -176,7 +188,7 @@ void main() {
         }
         vec2 endPos = probeWorld + dir * tMax;
         outColor = traceInterval(
-            startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, texelWorld, fineStep, 224,
+            startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 256,
             sigma, bounce, prevMeta, prevGiH);
         return;
     }
@@ -218,7 +230,7 @@ void main() {
         vec4 local = segLen < safe0
             ? vec4(0.0, 0.0, 0.0, exp(-sigma * segLen))
             : traceInterval(
-                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, texelWorld, fineStep, 96,
+                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 160,
                 sigma, bounce, prevMeta, prevGiH);
 
         if (local.a > 0.001) {

@@ -12,8 +12,8 @@ using Waylith.Rendering.PostFx;
 namespace RimLight.Rendering;
 
 internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
-    private const int JfaPasses = 6; // 1 seed init + 5 jump steps (16, 8, 4, 2, 1) -> covers 124 scene texels
-    private const int NumCascades = 5;
+    private const int MaxJfaPasses = 7; // 1 seed init + up to 6 jump steps (32..1 at 1024 Ultra)
+    private const int MaxCascades = 6; // 4 (Performance 256), 5 (Standard 512), 6 (Ultra 1024)
 
     private static readonly int GiTexPropId = ShaderPropertyId.GetOrCreate("_RimLightGI");
 
@@ -24,6 +24,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         int DynEmitterCount,
         int CascadeW,
         int CascadeH,
+        int NumCascades,
+        int JfaMaxJump,
         float OriginX,
         float OriginZ,
         float SpanX,
@@ -61,8 +63,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private struct JfaPush {
         public float JumpStep;
         public float IsFinalPass;
+        public float FallbackSafeTexels;
         public float Pad0;
-        public float Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -106,6 +108,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private RenderTexture[] _sceneTex = [];
     private RenderTexture[] _jfaA = [];
     private RenderTexture[] _jfaB = [];
+    private RenderTexture[] _jfaFinal = [];
     private RenderTexture[] _rcA = [];
     private RenderTexture[] _rcB = [];
     private RenderTexture[] _giTargets = [];
@@ -256,6 +259,9 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         }
 
         var sigmaDecay = 0.065f / MathF.Max(s.PointLightRadiusScale, 0.35f);
+        var majorTex = Math.Max(cascadeW, cascadeH);
+        var numCascades = majorTex <= 256 ? 4 : majorTex >= 1024 ? 6 : 5;
+        var jfaMaxJump = majorTex <= 256 ? 8 : majorTex >= 1024 ? 32 : 16;
         return new RcSnapshot(
             worldGpu,
             emissiveGpu,
@@ -263,6 +269,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             dynCount,
             cascadeW,
             cascadeH,
+            numCascades,
+            jfaMaxJump,
             originX,
             originZ,
             spanX,
@@ -333,6 +341,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _sceneTex = new RenderTexture[framesInFlight];
         _jfaA = new RenderTexture[framesInFlight];
         _jfaB = new RenderTexture[framesInFlight];
+        _jfaFinal = new RenderTexture[framesInFlight];
         _rcA = new RenderTexture[framesInFlight];
         _rcB = new RenderTexture[framesInFlight];
         _giTargets = new RenderTexture[framesInFlight];
@@ -422,6 +431,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _sceneTex = [];
         _jfaA = [];
         _jfaB = [];
+        _jfaFinal = [];
         _rcA = [];
         _rcB = [];
         _giTargets = [];
@@ -785,10 +795,10 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             [0],
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<JfaPush>(),
-            maxPassesPerFrame: JfaPasses) {
+            maxPassesPerFrame: MaxJfaPasses) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not RcSnapshot || (uint)frame >= (uint)owner._jfaA.Length) {
+            if (featurePayload is not RcSnapshot snap || (uint)frame >= (uint)owner._jfaA.Length) {
                 return;
             }
 
@@ -799,21 +809,27 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             BeginFrame(frame);
 
             // Pass 0: seed 1/4-res JFA grid from _sceneTex -> jfaA
-            var initPush = new JfaPush { JumpStep = 0f, IsFinalPass = 0f };
+            var initPush = new JfaPush { JumpStep = 0f, IsFinalPass = 0f, FallbackSafeTexels = 0f };
             SetPushConstants(in initPush);
             SetInput(0, owner._sceneTex[frame]);
             RecordPass(ctx.CommandBuffer, frame, jfaA);
 
-            // Passes 1..5: jump steps 16, 8, 4, 2, 1 -> final Euclidean SDF lands in jfaB
+            var fallbackSafe = (snap.JfaMaxJump * 2 - 1) * 4f - 8f;
             var src = jfaA;
             var dst = jfaB;
-            for (var step = 16; step >= 1; step >>= 1) {
-                var push = new JfaPush { JumpStep = step, IsFinalPass = step == 1 ? 1f : 0f };
+            for (var step = snap.JfaMaxJump; step >= 1; step >>= 1) {
+                var push = new JfaPush {
+                    JumpStep = step,
+                    IsFinalPass = step == 1 ? 1f : 0f,
+                    FallbackSafeTexels = fallbackSafe
+                };
                 SetPushConstants(in push);
                 SetInput(0, src);
                 RecordPass(ctx.CommandBuffer, frame, dst);
                 (src, dst) = (dst, src);
             }
+
+            owner._jfaFinal[frame] = src;
         }
     }
 
@@ -821,10 +837,10 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         : PostEffectPass(
             "RimLightRcCascade",
             "RimLightRcCascade.frag.glsl",
-            [0, 1, 2, 3],
+            [0, 1, 2, 3, 4],
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<CascadePush>(),
-            maxPassesPerFrame: NumCascades) {
+            maxPassesPerFrame: MaxCascades) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
             if (featurePayload is not RcSnapshot snap || (uint)frame >= (uint)owner._sceneTex.Length) {
@@ -843,11 +859,12 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             var prevGiTex = usePrevGi ? owner._giTargets[prevGiFrame] : sceneTex;
 
             SetInput(0, sceneTex);
-            SetInput(1, owner._jfaB[frame]);
+            SetInput(1, owner._jfaFinal[frame]);
             SetInput(3, prevGiTex);
+            SetInput(4, snap.WorldGrid, sceneTex.Sampler);
 
-            for (var c = NumCascades - 1; c >= 0; c--) {
-                var isTop = c == NumCascades - 1;
+            for (var c = snap.NumCascades - 1; c >= 0; c--) {
+                var isTop = c == snap.NumCascades - 1;
                 // Even cascades write rcA, odd write rcB -> final Cascade 0 always lands in rcA.
                 var dst = (c & 1) == 0 ? rcA : rcB;
                 var parent = (c & 1) == 0 ? rcB : rcA;
@@ -884,7 +901,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
 
             var giTarget = owner._giTargets[frame];
             SetInput(0, owner._rcA[frame]);
-            SetInput(1, owner._sceneTex[frame]);
+            SetInput(1, snap.WorldGrid, owner._sceneTex[frame].Sampler);
             var push = new ResolvePush {
                 OriginX = snap.OriginX,
                 OriginZ = snap.OriginZ,

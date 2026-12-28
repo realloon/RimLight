@@ -656,14 +656,18 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             && minZ <= GiOriginZ + GiSpanZ + 1f);
 
     private void UpdateRadianceWindow() {
-        const int baseSize = 512;
+        var baseSize = RimLightMod.Settings.GiQuality switch {
+            RimLightGiQuality.Performance => 256,
+            RimLightGiQuality.Ultra => 1024,
+            _ => 512
+        };
         var view = Find.CameraDriver.CurrentViewRect;
         var viewW = Math.Max(view.Width, 1);
         var viewH = Math.Max(view.Height, 1);
 
-        // Aspect-matched power-of-2 cascade targets (512x256 wide, 512x512 square, 256x512 tall) halve
-        // GPU pixels on widescreen with zero on-screen quality loss, keep both axes divisible by 2^5
-        // for 5 cascades with isotropic texelWorld, and keep a pan margin so small moves hit GI cache.
+        // Aspect-matched power-of-2 cascade targets (e.g. 512x256 wide, 512x512 square, 256x512 tall) halve
+        // GPU pixels on widescreen with zero on-screen quality loss, keep both axes divisible by 2^numCascades
+        // with isotropic texelWorld, and keep a pan margin so small moves hit GI cache.
         var (nextCascadeW, nextCascadeH) = PickCascadeResolution(viewW, viewH, baseSize);
 
         // Effective major-axis span guarantees both axes fit inside their isotropic world extents.
@@ -694,6 +698,15 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         var nextSpanX = nextMajorSpan * (nextCascadeW / (float)baseSize);
         var nextSpanZ = nextMajorSpan * (nextCascadeH / (float)baseSize);
+
+        // Enforce 1-tile wall Nyquist floor (probeWorld <= 1.0 tile): at 256-tile max zoom-out,
+        // a 256-base cascade (128 GI probes -> 2.0 tiles/probe) would skip 1-tile walls entirely,
+        // so promote Performance mode to 512 only at the 256-tile zoom-out tier.
+        if (baseSize < 512 && nextMajorSpan > 128f) {
+            nextCascadeW *= 2;
+            nextCascadeH *= 2;
+        }
+
         var shapeChanged = !_giWindowInit
                            || nextCascadeW != GiCascadeW
                            || nextCascadeH != GiCascadeH
@@ -713,7 +726,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         if (needsRecenter) {
             var centerX = (view.minX + view.maxX + 1) * 0.5f;
             var centerZ = (view.minZ + view.maxZ + 1) * 0.5f;
-            // Top cascade (c = 4) probe spacing is nextMajorSpan / 16 on BOTH axes regardless of 1:1 / 2:1 / 1:2 aspect.
+            // Top cascade probe spacing is nextMajorSpan / 16 on BOTH axes across all quality tiers (256/4, 512/5, 1024/6).
             var snap = nextMajorSpan / 16f;
             GiOriginX = MathF.Floor((centerX - nextSpanX * 0.5f) / snap) * snap;
             GiOriginZ = MathF.Floor((centerZ - nextSpanZ * 0.5f) / snap) * snap;

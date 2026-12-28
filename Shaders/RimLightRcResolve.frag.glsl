@@ -5,8 +5,8 @@ layout(location = 0) out vec4 outColor;
 
 // Cascade 0 in Direction-Major layout (e.g. 512x256 -> 2x2 angle blocks of 256x128 probes)
 layout(set = 0, binding = 0) uniform sampler2D _Cascade0;
-// Unified scene texture (2x probe resolution): .a > 0.5 marks solid wall occupancy
-layout(set = 0, binding = 1) uniform sampler2D _SceneTex;
+// Exact 1-tile map grid (.g > 0.5 = solid wall/closed door) for zero-bias symmetric wall classification
+layout(set = 0, binding = 1) uniform sampler2D _WorldGrid;
 
 // World bounds welded into the extra top metadata row (y == probeSide.y) of _RimLightGI
 // so LightOverlay and _PrevGI always read the exact bounds matching the bound VkImage.
@@ -14,11 +14,18 @@ layout(push_constant) uniform Push {
     vec4 bounds; // xy = originXZ, zw = spanXZ (exact integers, bit-exact in float16)
 } pc;
 
-vec4 sampleProbeIrradiance(ivec2 p, ivec2 probeSide) {
+bool isWallWorld(vec2 worldPos, ivec2 mapSize) {
+    ivec2 cell = ivec2(floor(worldPos));
+    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
+        return false;
+    }
+    return texelFetch(_WorldGrid, cell, 0).g > 0.5;
+}
+
+vec4 sampleProbeIrradiance(ivec2 p, ivec2 probeSide, ivec2 mapSize) {
     p = clamp(p, ivec2(0), probeSide - 1);
-    // Match RimLightRcCascade's exact probe-center scene lookup (ivec2((p + 0.5) * 2.0) == p * 2 + 1)
-    // so shadowed indoor air probes keep alpha = 1.0 instead of being misclassified as solid walls.
-    if (texelFetch(_SceneTex, p * 2 + ivec2(1, 1), 0).a > 0.5) {
+    vec2 probeWorld = pc.bounds.xy + ((vec2(p) + 0.5) / vec2(probeSide)) * pc.bounds.zw;
+    if (isWallWorld(probeWorld, mapSize)) {
         return vec4(0.0, 0.0, 0.0, 0.0);
     }
 
@@ -39,8 +46,9 @@ void main() {
         return;
     }
 
+    ivec2 mapSize = textureSize(_WorldGrid, 0);
     ivec2 p = clamp(rawP, ivec2(0), probeSide - 1);
-    vec4 center = sampleProbeIrradiance(p, probeSide);
+    vec4 center = sampleProbeIrradiance(p, probeSide, mapSize);
 
     // Keep solid wall probes zeroed so room light never bleeds across 1-tile walls
     if (center.a < 0.5) {
@@ -48,26 +56,41 @@ void main() {
         return;
     }
 
-    // Gentle wall-aware 3x3 tent filter smooths Cascade 0's 4-ray near-field pattern right beside torches
+    // Gentle wall-aware 3x3 tent filter smooths Cascade 0's 4-ray near-field pattern right beside torches.
+    // Diagonal taps are gated on BOTH adjacent cardinal probes being open air to prevent diagonal corner bleed.
     vec3 sum = center.rgb * 4.0;
     float wSum = 4.0;
 
-    ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    for (int i = 0; i < 4; i++) {
-        vec4 n = sampleProbeIrradiance(p + card[i], probeSide);
-        if (n.a > 0.5) {
-            sum += n.rgb * 2.0;
-            wSum += 2.0;
-        }
-    }
+    vec4 nW = sampleProbeIrradiance(p + ivec2(-1, 0), probeSide, mapSize);
+    vec4 nE = sampleProbeIrradiance(p + ivec2( 1, 0), probeSide, mapSize);
+    vec4 nS = sampleProbeIrradiance(p + ivec2( 0,-1), probeSide, mapSize);
+    vec4 nN = sampleProbeIrradiance(p + ivec2( 0, 1), probeSide, mapSize);
 
-    ivec2 diag[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
-    for (int i = 0; i < 4; i++) {
-        vec4 n = sampleProbeIrradiance(p + diag[i], probeSide);
-        if (n.a > 0.5) {
-            sum += n.rgb;
-            wSum += 1.0;
-        }
+    bool openW = nW.a > 0.5;
+    bool openE = nE.a > 0.5;
+    bool openS = nS.a > 0.5;
+    bool openN = nN.a > 0.5;
+
+    if (openW) { sum += nW.rgb * 2.0; wSum += 2.0; }
+    if (openE) { sum += nE.rgb * 2.0; wSum += 2.0; }
+    if (openS) { sum += nS.rgb * 2.0; wSum += 2.0; }
+    if (openN) { sum += nN.rgb * 2.0; wSum += 2.0; }
+
+    if (openW && openS) {
+        vec4 n = sampleProbeIrradiance(p + ivec2(-1, -1), probeSide, mapSize);
+        if (n.a > 0.5) { sum += n.rgb; wSum += 1.0; }
+    }
+    if (openE && openS) {
+        vec4 n = sampleProbeIrradiance(p + ivec2(1, -1), probeSide, mapSize);
+        if (n.a > 0.5) { sum += n.rgb; wSum += 1.0; }
+    }
+    if (openW && openN) {
+        vec4 n = sampleProbeIrradiance(p + ivec2(-1, 1), probeSide, mapSize);
+        if (n.a > 0.5) { sum += n.rgb; wSum += 1.0; }
+    }
+    if (openE && openN) {
+        vec4 n = sampleProbeIrradiance(p + ivec2(1, 1), probeSide, mapSize);
+        if (n.a > 0.5) { sum += n.rgb; wSum += 1.0; }
     }
 
     outColor = vec4(sum / wSum, 1.0);
