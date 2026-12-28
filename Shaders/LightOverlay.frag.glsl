@@ -60,6 +60,40 @@ vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
     ivec2 selfCell = ivec2(floor(worldXZ));
     vec4 selfData = fetchSkyCell(selfCell, mapSize);
 
+    // Closed doors sit between a wall frame and open air: interpolate sky visibility across the door
+    // from its exterior/lit side to its interior/dark side (mirroring sampleRadianceGI) so exterior doors
+    // receive daylight on their outward-facing half without leaking sky light indoors.
+    if (selfData.g > 0.5 && selfData.g < 0.85) {
+        vec2 uLocal = fract(worldXZ);
+        vec4 dS = fetchSkyCell(selfCell + ivec2(0, -1), mapSize);
+        vec4 dN = fetchSkyCell(selfCell + ivec2(0,  1), mapSize);
+        vec4 dW = fetchSkyCell(selfCell + ivec2(-1, 0), mapSize);
+        vec4 dE = fetchSkyCell(selfCell + ivec2( 1, 0), mapSize);
+
+        bool openS = dS.g < 0.5;
+        bool openN = dN.g < 0.5;
+        bool openW = dW.g < 0.5;
+        bool openE = dE.g < 0.5;
+
+        float skyS = openS ? dS.b : 0.0;
+        float skyN = openN ? dN.b : 0.0;
+        float skyW = openW ? dW.b : 0.0;
+        float skyE = openE ? dE.b : 0.0;
+
+        float doorVis = selfData.r;
+        if (openN || openS) {
+            float s = smoothstep(0.0, 1.0, uLocal.y);
+            float t = s * s * (3.0 - 2.0 * s);
+            doorVis = max(doorVis, mix(skyS, skyN, t));
+        }
+        if (openE || openW) {
+            float s = smoothstep(0.0, 1.0, uLocal.x);
+            float t = s * s * (3.0 - 2.0 * s);
+            doorVis = max(doorVis, mix(skyW, skyE, t));
+        }
+        return vec3(doorVis, 0.0, 0.0);
+    }
+
     vec2 p = worldXZ - 0.5;
     ivec2 c0 = ivec2(floor(p));
     vec2 f = fract(p);
@@ -234,7 +268,8 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
 
     float curSkyGlow = clamp(u._RimLightEnv.y, 0.0, 1.0);
     float nightFactor = 1.0 - curSkyGlow;
-    float nightScale = mix(1.0, mix(1.0, 0.05, u._RimLightLighting.w), nightFactor);
+    // Floor at 0.28 so 0..100% spans the full readable darkness range under AgX without a pitch-black dead zone.
+    float nightScale = mix(1.0, mix(1.0, 0.28, u._RimLightLighting.w), nightFactor);
 
     vec3 skyColor = u._Color.rgb * u._RimLightLighting.z * nightScale;
     // Matches vanilla SectionLayer_LightingOverlay.RoofedAreaMinSkyCover = 100 (1 - 100/255 = 155/255) at IndoorAmbient = 1.0

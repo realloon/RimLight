@@ -13,7 +13,7 @@
   <RimLight_SunShadowStrength>对比度：{VALUE}</RimLight_SunShadowStrength>
   <RimLight_SunShadowSoftness>柔和度：{VALUE}</RimLight_SunShadowSoftness>
   <RimLight_DawnDuskTint>冷暖光色：{VALUE}</RimLight_DawnDuskTint>
-  <RimLight_RainWetnessEnabled>雨天湿润</RimLight_RainWetnessEnabled>
+  <RimLight_RainWetnessEnabled>雨水浸润</RimLight_RainWetnessEnabled>
   <RimLight_RainWetnessStrength>强度：{VALUE}</RimLight_RainWetnessStrength>
 
   <RimLight_PointLightsEnabled>地图光源</RimLight_PointLightsEnabled>
@@ -35,6 +35,8 @@
   <RimLight_Exposure>曝光：{VALUE}</RimLight_Exposure>
   <RimLight_Warmth>色温：{VALUE}</RimLight_Warmth>
   <RimLight_Vignette>暗角：{VALUE}</RimLight_Vignette>
+  <RimLight_DayNightGradingEnabled>昼夜氛围</RimLight_DayNightGradingEnabled>
+  <RimLight_DayNightGradingStrength>强度：{VALUE}</RimLight_DayNightGradingStrength>
 
   <RimLight_ReloadShaders>重载着色器</RimLight_ReloadShaders>
   <RimLight_ResetDefaults>恢复默认</RimLight_ResetDefaults>

@@ -15,7 +15,7 @@ public sealed class RimLightSettings : ModSettings {
     private const bool DefaultLightingEnabled = true;
     private const bool DefaultSkyLightEnabled = true;
     private const float DefaultSkyLightIntensity = 1.00f;
-    private const float DefaultNightDarkness = 0.50f;
+    private const float DefaultNightDarkness = 0.25f;
     private const float DefaultIndoorAmbient = 0.35f;
 
     private const bool DefaultSunShadowsEnabled = true;
@@ -41,6 +41,8 @@ public sealed class RimLightSettings : ModSettings {
     private const float DefaultExposure = 1.10f;
     private const float DefaultWarmth = 0.05f;
     private const float DefaultVignette = 0.25f;
+    private const bool DefaultDayNightGradingEnabled = true;
+    private const float DefaultDayNightGradingStrength = 1.00f;
 
     public bool Enabled = DefaultEnabled;
     public bool AdvancedMode = DefaultAdvancedMode;
@@ -74,6 +76,8 @@ public sealed class RimLightSettings : ModSettings {
     public float Exposure = DefaultExposure;
     public float Warmth = DefaultWarmth;
     public float Vignette = DefaultVignette;
+    public bool DayNightGradingEnabled = DefaultDayNightGradingEnabled;
+    public float DayNightGradingStrength = DefaultDayNightGradingStrength;
 
     public void ResetDefaults() {
         Enabled = DefaultEnabled;
@@ -107,6 +111,8 @@ public sealed class RimLightSettings : ModSettings {
         Exposure = DefaultExposure;
         Warmth = DefaultWarmth;
         Vignette = DefaultVignette;
+        DayNightGradingEnabled = DefaultDayNightGradingEnabled;
+        DayNightGradingStrength = DefaultDayNightGradingStrength;
     }
 
     public override void ExposeData() {
@@ -143,5 +149,8 @@ public sealed class RimLightSettings : ModSettings {
         Scribe_Values.Look(ref Exposure, nameof(Exposure), DefaultExposure);
         Scribe_Values.Look(ref Warmth, nameof(Warmth), DefaultWarmth);
         Scribe_Values.Look(ref Vignette, nameof(Vignette), DefaultVignette);
+        Scribe_Values.Look(ref DayNightGradingEnabled, nameof(DayNightGradingEnabled), DefaultDayNightGradingEnabled);
+        Scribe_Values.Look(ref DayNightGradingStrength, nameof(DayNightGradingStrength),
+            DefaultDayNightGradingStrength);
     }
 }

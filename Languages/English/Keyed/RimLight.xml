@@ -35,6 +35,8 @@
   <RimLight_Exposure>Exposure: {VALUE}</RimLight_Exposure>
   <RimLight_Warmth>Warmth: {VALUE}</RimLight_Warmth>
   <RimLight_Vignette>Vignette: {VALUE}</RimLight_Vignette>
+  <RimLight_DayNightGradingEnabled>Day/night atmosphere</RimLight_DayNightGradingEnabled>
+  <RimLight_DayNightGradingStrength>Intensity: {VALUE}</RimLight_DayNightGradingStrength>
 
   <RimLight_ReloadShaders>Reload shaders</RimLight_ReloadShaders>
   <RimLight_ResetDefaults>Reset defaults</RimLight_ResetDefaults>

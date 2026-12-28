@@ -15,11 +15,15 @@ layout(set = 0, binding = 6) uniform sampler2D _WorldGrid;
 // p1: x = warmth, y = vanillaSaturation, z = waterSheenActive (0 or 1), w = pointIntensity
 // p2: x = camMinX, y = camMaxZ, z = camSizeX, w = camSizeZ
 // p3: x = mapWidth, y = mapHeight, z = hasWaterOutput, w = wetness (0..1.5)
+// p4: rgb = day/night shadow tint (linear), w = dayNightGradingActive (0 or 1)
+// p5: rgb = day/night highlight tint (linear), w = dayNightSaturation
 layout(push_constant) uniform Push {
     vec4 p0;
     vec4 p1;
     vec4 p2;
     vec4 p3;
+    vec4 p4;
+    vec4 p5;
 } pc;
 
 vec3 AgxDefaultContrastApprox(vec3 x) {
@@ -212,6 +216,17 @@ void main() {
     float warmth = pc.p1.x;
     vec3 balance = vec3(1.0 + warmth * 0.25, 1.0 + warmth * 0.05, 1.0 - warmth * 0.25);
     lin *= max(balance, vec3(0.1));
+
+    // Dynamic day/night split-toning (time-aware shadow/highlight grading)
+    if (pc.p4.w > 0.5) {
+        float gradeLuma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float lightW = smoothstep(0.06, 0.28, sqrt(max(gradeLuma, 0.0)));
+        lin *= mix(pc.p4.rgb, pc.p5.rgb, lightW);
+        if (abs(pc.p5.w - 1.0) > 0.001) {
+            float l = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+            lin = max(mix(vec3(l), lin, pc.p5.w), vec3(0.0));
+        }
+    }
 
     // Exposure
     lin *= pc.p0.y;

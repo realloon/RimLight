@@ -105,6 +105,16 @@ internal sealed class RimLightSettingsView {
     }
 
     private static void DrawPostProcessingSection(Listing_Standard list, RimLightSettings settings) {
+        list.CheckboxLabeled("RimLight_BloomEnabled".Translate(), ref settings.BloomEnabled);
+        if (settings.BloomEnabled && settings.AdvancedMode) {
+            BeginIndent(list);
+            DrawPercentSlider(list, "RimLight_BloomIntensity", ref settings.BloomIntensity, 0f, 2.0f);
+            DrawPercentSlider(list, "RimLight_BloomThreshold", ref settings.BloomThreshold, 0.05f, 1.20f);
+            DrawMultiplierSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.3f, 2.5f);
+            EndIndent(list);
+        }
+
+        list.Gap();
         list.CheckboxLabeled("RimLight_RainWetnessEnabled".Translate(), ref settings.RainWetnessEnabled);
         if (settings.RainWetnessEnabled && settings.AdvancedMode) {
             BeginIndent(list);
@@ -113,12 +123,11 @@ internal sealed class RimLightSettingsView {
         }
 
         list.Gap();
-        list.CheckboxLabeled("RimLight_BloomEnabled".Translate(), ref settings.BloomEnabled);
-        if (settings.BloomEnabled && settings.AdvancedMode) {
+        list.CheckboxLabeled("RimLight_DayNightGradingEnabled".Translate(), ref settings.DayNightGradingEnabled);
+        if (settings.DayNightGradingEnabled && settings.AdvancedMode) {
             BeginIndent(list);
-            DrawPercentSlider(list, "RimLight_BloomIntensity", ref settings.BloomIntensity, 0f, 2.0f);
-            DrawPercentSlider(list, "RimLight_BloomThreshold", ref settings.BloomThreshold, 0.05f, 1.20f);
-            DrawMultiplierSlider(list, "RimLight_BloomRadius", ref settings.BloomRadius, 0.3f, 2.5f);
+            DrawPercentSlider(list, "RimLight_DayNightGradingStrength", ref settings.DayNightGradingStrength,
+                0f, 1.5f);
             EndIndent(list);
         }
 

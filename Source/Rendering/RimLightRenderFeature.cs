@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Brutal.VulkanApi;
+using RimWorld;
 using RimWorld.Planet;
 using RimWorldWaylith.Rendering;
 using Verse;
@@ -36,7 +37,15 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         float CamHalfHeight,
         float MapWidth,
         float MapHeight,
-        float PointIntensity);
+        float PointIntensity,
+        float GradeShadowR,
+        float GradeShadowG,
+        float GradeShadowB,
+        float GradeActive,
+        float GradeHighR,
+        float GradeHighG,
+        float GradeHighB,
+        float GradeSat);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ExtractPush {
@@ -80,6 +89,14 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         public float MapHeight;
         public float HasWaterOutput;
         public float Wetness;
+        public float GradeShadowR;
+        public float GradeShadowG;
+        public float GradeShadowB;
+        public float GradeActive;
+        public float GradeHighR;
+        public float GradeHighG;
+        public float GradeHighB;
+        public float GradeSat;
     }
 
     private readonly PostFxFeature _vanillaPostFx;
@@ -110,13 +127,15 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return false;
             }
 
-            var comp = Find.CurrentMap?.GetComponent<RimLightMapComponent>();
-            if (comp == null) {
+            var map = Find.CurrentMap;
+            var comp = map?.GetComponent<RimLightMapComponent>();
+            if (map == null || comp == null) {
                 return false;
             }
 
             return (s.LightingEnabled && s.PointLightsEnabled && comp.HasWater)
-                   || (s.RainWetnessEnabled && comp.GroundWetness > 0.001f);
+                   || (s.RainWetnessEnabled && comp.GroundWetness > 0.001f)
+                   || (s.DayNightGradingEnabled && s.DayNightGradingStrength > 0.001f && IsDayNightGradingActive(map));
         }
     }
 
@@ -153,6 +172,14 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         var camHalfHeight = 0f;
         var mapWidth = 0f;
         var mapHeight = 0f;
+        var gradeShadowR = 1f;
+        var gradeShadowG = 1f;
+        var gradeShadowB = 1f;
+        var gradeActive = 0f;
+        var gradeHighR = 1f;
+        var gradeHighG = 1f;
+        var gradeHighB = 1f;
+        var gradeSat = 1f;
 
         if (Current.ProgramState == ProgramState.Playing && WorldRendererUtility.DrawingMap) {
             var map = Find.CurrentMap;
@@ -197,6 +224,11 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                     waterGrid = wetWgGpu;
                     worldGrid = worldGpu;
                 }
+
+                if (s.DayNightGradingEnabled) {
+                    (gradeShadowR, gradeShadowG, gradeShadowB, gradeHighR, gradeHighG, gradeHighB, gradeSat,
+                        gradeActive) = ComputeDayNightGrading(map, s.DayNightGradingStrength);
+                }
             }
         }
 
@@ -222,7 +254,15 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             CamHalfHeight: camHalfHeight,
             MapWidth: mapWidth,
             MapHeight: mapHeight,
-            PointIntensity: s.PointLightIntensity);
+            PointIntensity: s.PointLightIntensity,
+            GradeShadowR: gradeShadowR,
+            GradeShadowG: gradeShadowG,
+            GradeShadowB: gradeShadowB,
+            GradeActive: gradeActive,
+            GradeHighR: gradeHighR,
+            GradeHighG: gradeHighG,
+            GradeHighB: gradeHighB,
+            GradeSat: gradeSat);
     }
 
     public void OnRenderTargetRebuilt(IRenderTarget renderTarget) {
@@ -243,6 +283,93 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             pass.Dispose();
         }
     }
+
+    private static bool IsDayNightGradingActive(Map map) =>
+        map.Biome?.disableSkyLighting != true
+        && (map.skyManager.CurSkyGlow < 0.34f || GenCelestial.CurCelestialSunGlow(map) < 0.94f);
+
+    private static (float sr, float sg, float sb, float hr, float hg, float hb, float sat, float active)
+        ComputeDayNightGrading(Map map, float strength) {
+        if (strength <= 0.001f || map.Biome?.disableSkyLighting == true) {
+            return (1f, 1f, 1f, 1f, 1f, 1f, 1f, 0f);
+        }
+
+        var celestialGlow = Math.Clamp(GenCelestial.CurCelestialSunGlow(map), 0f, 1f);
+        var curSkyGlow = Math.Clamp(map.skyManager.CurSkyGlow, 0f, 1f);
+        var dayPercent = GenLocalDate.DayPercent(map);
+
+        // Smooth periodic morning (0) <-> evening (1) blend with zero discontinuity across noon or midnight.
+        var duskBlend = 0.5f - 0.5f * MathF.Sin(dayPercent * MathF.Tau);
+
+        // Twilight bell peaks across RimWorld's horizon transition (celestialGlow ~0.35..0.62) where vanilla
+        // shadow strength dips to 0, then hands off smoothly to LightOverlay's directional sunlit/shadow tint.
+        var twilightRaw = SmoothStep(0.04f, 0.35f, celestialGlow) * (1f - SmoothStep(0.62f, 0.94f, celestialGlow));
+
+        // Attenuate golden-hour warmth during precipitation or eclipses. Do NOT use CurSky.colors.shadow here:
+        // even vanilla Clear weather sets skyColorsDusk.shadow to (0.955, 0.886, 0.914), which would falsely
+        // crush clear sunset atmosphere.
+        var precip = Math.Clamp(MathF.Max(map.weatherManager.RainRate, map.weatherManager.SnowRate), 0f, 1f);
+        var eclipseClarity = Math.Clamp(curSkyGlow / MathF.Max(celestialGlow, 0.05f), 0f, 1f);
+        var sunClarity = eclipseClarity * (1f - 0.65f * precip);
+
+        var twilight = twilightRaw * sunClarity;
+        var night = (1f - SmoothStep(0.05f, 0.34f, curSkyGlow)) * (1f - twilight * 0.65f);
+
+        var total = twilight + night;
+        if (total <= 0.001f) {
+            return (1f, 1f, 1f, 1f, 1f, 1f, 1f, 0f);
+        }
+
+        // Dawn: fresh rosy-peach sunrise + crisp misty blue-lavender shadows (distinct from vanilla's orange dusk)
+        // Dusk: rich golden-amber sunset + deep twilight indigo-violet shadows
+        var twShadowR = Lerp(0.76f, 0.78f, duskBlend);
+        var twShadowG = Lerp(0.88f, 0.80f, duskBlend);
+        var twShadowB = Lerp(1.32f, 1.30f, duskBlend);
+        var twHighR = Lerp(1.18f, 1.32f, duskBlend);
+        var twHighG = Lerp(1.00f, 0.98f, duskBlend);
+        var twHighB = Lerp(0.96f, 0.64f, duskBlend);
+        var twSat = Lerp(1.05f, 1.10f, duskBlend);
+
+        // Night: cool moonlit indigo shadows while keeping bright indoor firelight/lamps cozy and warm
+        const float nShadowR = 0.76f;
+        const float nShadowG = 0.88f;
+        const float nShadowB = 1.28f;
+        const float nHighR = 1.06f;
+        const float nHighG = 1.01f;
+        const float nHighB = 0.92f;
+        const float nSat = 0.94f;
+
+        var invTotal = 1f / MathF.Max(total, 1f);
+        var wTw = twilight * invTotal;
+        var wNi = night * invTotal;
+        var wNeutral = MathF.Max(0f, 1f - wTw - wNi);
+
+        var sr = wNeutral + twShadowR * wTw + nShadowR * wNi;
+        var sg = wNeutral + twShadowG * wTw + nShadowG * wNi;
+        var sb = wNeutral + twShadowB * wTw + nShadowB * wNi;
+        var hr = wNeutral + twHighR * wTw + nHighR * wNi;
+        var hg = wNeutral + twHighG * wTw + nHighG * wNi;
+        var hb = wNeutral + twHighB * wTw + nHighB * wNi;
+        var sat = wNeutral + twSat * wTw + nSat * wNi;
+
+        var s = Math.Clamp(strength, 0f, 1.5f);
+        sr = MathF.Max(0.4f, 1f + (sr - 1f) * s);
+        sg = MathF.Max(0.4f, 1f + (sg - 1f) * s);
+        sb = MathF.Max(0.4f, 1f + (sb - 1f) * s);
+        hr = MathF.Max(0.4f, 1f + (hr - 1f) * s);
+        hg = MathF.Max(0.4f, 1f + (hg - 1f) * s);
+        hb = MathF.Max(0.4f, 1f + (hb - 1f) * s);
+        sat = Math.Clamp(1f + (sat - 1f) * s, 0.7f, 1.3f);
+
+        return (sr, sg, sb, hr, hg, hb, sat, 1f);
+    }
+
+    private static float SmoothStep(float edge0, float edge1, float x) {
+        var t = Math.Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float Lerp(float a, float b, float t) => a + (b - a) * t;
 
     private RenderTexture? GetSceneColor(int frameIndex) => _vanillaComposite.Source?.Invoke(frameIndex);
 
@@ -520,7 +647,15 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 MapWidth = snapshot.MapWidth,
                 MapHeight = snapshot.MapHeight,
                 HasWaterOutput = waterSheen && snapshot.WaterOutput != null ? 1f : 0f,
-                Wetness = wetnessActive ? snapshot.Wetness : 0f
+                Wetness = wetnessActive ? snapshot.Wetness : 0f,
+                GradeShadowR = snapshot.GradeShadowR,
+                GradeShadowG = snapshot.GradeShadowG,
+                GradeShadowB = snapshot.GradeShadowB,
+                GradeActive = snapshot.GradeActive,
+                GradeHighR = snapshot.GradeHighR,
+                GradeHighG = snapshot.GradeHighG,
+                GradeHighB = snapshot.GradeHighB,
+                GradeSat = snapshot.GradeSat
             };
             SetPushConstants(in push);
             RecordInline(in ctx, ctx.RenderPass, ctx.SampleCount);
