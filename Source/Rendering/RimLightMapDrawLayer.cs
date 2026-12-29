@@ -15,7 +15,7 @@ public sealed class RimLightMapDrawLayer : MapDrawLayer {
     }
 
     public override void Regenerate() {
-        _component.RebuildWorldGrid();
+        _component.MarkWorldGridDirty();
         Dirty = false;
     }
 

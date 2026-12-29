@@ -184,23 +184,22 @@ vec3 applySurfaceEffects(vec3 baseLin) {
         return baseLin;
     }
 
-    float wetnessRaw = pc.p3.w;
-    float wetClamped = clamp(wetnessRaw, 0.0, 1.0);
-    float wetGain = clamp(wetnessRaw, 0.0, 1.5);
+    float wetness = clamp(pc.p3.w, 0.0, 1.5);
     float isFloor = smoothstep(0.74, 0.96, smoothSurf.b);
     float roofEdge = smoothstep(0.30, 0.80, textureLod(_WorldGrid, worldXZ / mapSizeF, 0.0).r);
 
     // Gentle world-locked dampness variation keeps large terrain patches organic rather than flat-tinted
     float dampVar = valueNoise2D(worldXZ * 0.26 + vec2(11.3, 4.7)) * 0.70
                   + valueNoise2D(worldXZ * 0.65 - vec2(5.1, 19.4)) * 0.30;
-    float dampMask = wetClamped * roofEdge * wetEligible * mix(0.84, 1.0, dampVar);
+    float dampAmount = wetness * roofEdge * wetEligible * mix(0.84, 1.0, dampVar);
 
-    // Porous wet darkening + rich chroma shift (internal total reflection in a thin moisture film)
-    float targetAlbedo = mix(0.74, 0.78, isFloor);
-    float darkFactor = mix(1.0, targetAlbedo, clamp(dampMask * min(wetGain, 1.3), 0.0, 1.0));
+    // Porous wet darkening + rich chroma shift (linear across 0..1.5 so mid-strength and 100%..150%
+    // both respond smoothly without quadratic falloff or early saturation).
+    float baseDarken = mix(0.26, 0.22, isFloor);
+    float darkFactor = max(0.55, 1.0 - baseDarken * dampAmount);
     vec3 res = baseLin * darkFactor;
     float resLuma = dot(res, vec3(0.2126, 0.7152, 0.0722));
-    return max(mix(vec3(resLuma), res, 1.0 + 0.15 * dampMask), vec3(0.0));
+    return max(mix(vec3(resLuma), res, 1.0 + 0.15 * dampAmount), vec3(0.0));
 }
 
 void main() {

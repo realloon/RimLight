@@ -274,6 +274,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             : _giFadeProgress * _giFadeProgress * (3f - 2f * _giFadeProgress);
 
         // Reuse the cached GPU GI target when steady (or paused mid-fade with nothing changing: 0.00 ms GPU, 0 alloc).
+        // DoorClosedVersion always increments alongside WorldGridVersion (sceneChanged => _convergeFrames >= 1),
+        // so captureFadeSource is guaranteed false here.
         if (_convergeFrames <= 0) {
             if (!_fadeDisplayActive) {
                 return null;
@@ -284,9 +286,9 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 return new FrameWork(null, CaptureFadeSource: false, FadeT: 1f);
             }
 
-            return paused && !captureFadeSource
+            return paused
                 ? null
-                : new FrameWork(null, captureFadeSource, fadeT);
+                : new FrameWork(null, CaptureFadeSource: false, FadeT: fadeT);
         }
 
         _convergeFrames--;

@@ -116,7 +116,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     public override void FinalizeInit() {
         base.FinalizeInit();
         if (!_wetnessInitialized) {
-            _groundWetness = ComputeInstantTargetWetness();
+            _groundWetness = ComputeTargetWetness();
             _wetnessInitialized = true;
         }
 
@@ -144,17 +144,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     }
 
     public override void MapComponentTick() {
-        var rainRate = map.weatherManager.RainRate;
-        var snowRate = map.weatherManager.SnowRate;
-        var liquidRain = rainRate > 0.01f && rainRate >= snowRate && map.mapTemperature.OutdoorTemp > -1f;
-
-        if (!_wetnessInitialized) {
-            _groundWetness = liquidRain ? Math.Clamp(rainRate * 1.4f, 0f, 1f) : 0f;
-            _wetnessInitialized = true;
-        }
-
-        if (liquidRain) {
-            var target = Math.Clamp(rainRate * 1.5f, 0f, 1f);
+        var target = ComputeTargetWetness();
+        if (target > 0f) {
             _groundWetness = _groundWetness < target
                 ? MathF.Min(target, _groundWetness + 0.0014f)
                 : MathF.Max(target, _groundWetness - 0.0004f);
@@ -173,12 +164,42 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
     }
 
-    private float ComputeInstantTargetWetness() {
+    private float ComputeTargetWetness() {
         var rainRate = map.weatherManager.RainRate;
         var snowRate = map.weatherManager.SnowRate;
         return rainRate > 0.01f && rainRate >= snowRate && map.mapTemperature.OutdoorTemp > -1f
-            ? Math.Clamp(rainRate * 1.4f, 0f, 1f)
+            ? Math.Clamp(rainRate * 1.5f, 0f, 1f)
             : 0f;
+    }
+
+    internal void MarkWorldGridDirty() {
+        _fullGridDirty = true;
+        _hasFullDirtyBounds = false;
+    }
+
+    // Treat always-passable transparent doors (e.g. Odyssey VacBarrier, where FreePassage is true while Open stays
+    // false) identically to open doors so they never block sky bounce, sun shadows, or point-light GI.
+    private static bool IsOpenDoor(Building? edifice) =>
+        edifice is Building_Door { Open: true } or Building_Door { FreePassage: true };
+
+    private static void ClassifyCellOptics(
+        Building? edifice,
+        RoofDef? roof,
+        out bool blockLight,
+        out byte blockG,
+        out byte sunHeightA) {
+        var openDoor = IsOpenDoor(edifice);
+        blockLight = !openDoor && edifice?.def.blockLight == true;
+        // G: 0 = open air/open door, 180 = closed door (still > 0.5 opaque), 255 = solid wall/rock
+        blockG = blockLight
+            ? edifice is Building_Door ? (byte)180 : (byte)255
+            : (byte)0;
+        var sunHeight = roof != null
+            ? 1f
+            : openDoor
+                ? 0f
+                : edifice?.def.staticSunShadowHeight ?? 0f;
+        sunHeightA = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
     }
 
     public void RebuildWorldGrid() {
@@ -205,7 +226,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             var edifice = edifices[i];
 
             _skyOpen[i] = roof == null;
-            _blockLight[i] = edifice is not Building_Door { Open: true } && edifice?.def.blockLight == true;
+            _blockLight[i] = !IsOpenDoor(edifice) && edifice?.def.blockLight == true;
             _wallSkyLit[i] = false;
             _skyLightRaw[i] = roof == null ? 1f : 0f;
         }
@@ -220,7 +241,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 }
 
                 var edifice = edifices[idx];
-                if (edifice == null || edifice.def.altitudeLayer == AltitudeLayer.DoorMoveable) {
+                if (edifice is null or Building_Door) {
                     continue;
                 }
 
@@ -248,19 +269,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         SmoothSkyLightRegion(0, 0, width - 1, height - 1, width, height, updatePixels: false);
 
         for (var i = 0; i < cellCount; i++) {
-            var roof = roofGrid.RoofAt(i);
-            var edifice = edifices[i];
-            var sunHeight = roof != null
-                ? 1f
-                : edifice is Building_Door { Open: true }
-                    ? 0f
-                    : edifice?.def.staticSunShadowHeight ?? 0f;
+            ClassifyCellOptics(edifices[i], roofGrid.RoofAt(i), out _, out var g, out var a);
 
             var r = (byte)(_skyOpen[i] || _wallSkyLit[i] ? 255 : 0);
-            // G: 0 = open air/open door, 180 = closed door (still > 0.5 opaque), 255 = solid wall/rock
-            var g = _blockLight[i] ? edifice is Building_Door ? (byte)180 : (byte)255 : (byte)0;
             var b = (byte)Math.Clamp((int)MathF.Round(_skyLight[i] * 255f), 0, 255);
-            var a = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
             _pixels[i] = new Color32(r, g, b, a);
         }
 
@@ -306,16 +318,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             }
 
             var idx = z * width + x;
-            var roof = roofGrid.RoofAt(idx);
-            var edifice = edifices[idx];
-            var newBlock = edifice is not Building_Door { Open: true } && edifice?.def.blockLight == true;
-            var newG = newBlock ? edifice is Building_Door ? (byte)180 : (byte)255 : (byte)0;
-            var sunHeight = roof != null
-                ? 1f
-                : edifice is Building_Door { Open: true }
-                    ? 0f
-                    : edifice?.def.staticSunShadowHeight ?? 0f;
-            var newA = (byte)Math.Clamp((int)MathF.Round(sunHeight * 255f), 0, 255);
+            ClassifyCellOptics(edifices[idx], roofGrid.RoofAt(idx), out var newBlock, out var newG, out var newA);
 
             var oldPixel = _pixels[idx];
             if (newBlock == _blockLight[idx] && newG == oldPixel.g && newA == oldPixel.a) {
@@ -601,48 +604,62 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var s = RimLightMod.Settings;
         var takeover = s.Enabled && s.LightingEnabled;
         var useRc = takeover && s.PointLightsEnabled;
+        var needWetness = s.Enabled
+                          && s.RainWetnessEnabled
+                          && s.RainWetnessStrength > 0.001f
+                          && _groundWetness > 0.001f;
+        var needWorldGrid = takeover || needWetness;
+        var needWaterGrid = useRc || needWetness;
 
         if (useRc) {
             UpdateRadianceWindow();
         }
 
-        if (_fullGridDirty || _gridTexture == null) {
-            RebuildWorldGrid();
+        if (needWorldGrid) {
+            if (_fullGridDirty || _gridTexture == null) {
+                RebuildWorldGrid();
+            } else if (_dirtyDoorCells.Count > 0) {
+                ApplyDirtyDoors();
+            }
         } else if (_dirtyDoorCells.Count > 0) {
-            ApplyDirtyDoors();
+            // Avoid unbounded list growth while lighting/wetness are disabled; rebuild once when re-enabled.
+            MarkWorldGridDirty();
+            _dirtyDoorCells.Clear();
         }
 
-        var needWaterGrid = useRc || (s.Enabled && s.RainWetnessEnabled && _groundWetness > 0.001f);
         if (needWaterGrid && (_waterGridDirty || _waterTexture == null)) {
             RebuildWaterGrid();
         }
 
-        if (_gridTexture == null) {
-            return;
+        if (needWorldGrid && _gridTexture != null) {
+            if (_boundGridTexture != _gridTexture) {
+                GlobalShaderState.SetTexture(WorldGridPropId, _gridTexture);
+                _boundGridTexture = _gridTexture;
+            }
+
+            if (_skyFadeStartedThisFrame) {
+                _skyFadeStartedThisFrame = false;
+            } else if (_skyFadeProgress < 1f && !Find.TickManager.Paused) {
+                var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
+                var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
+                _skyFadeProgress = MathF.Min(1f, _skyFadeProgress + dt * rate / DoorFadeDurationSec);
+            }
+
+            var prevGridToBind = _skyFadeProgress < 1f && _prevGridTexture?.GpuResource != null
+                ? _prevGridTexture
+                : _gridTexture;
+            if (_boundPrevGridTexture != prevGridToBind) {
+                GlobalShaderState.SetTexture(PrevWorldGridPropId, prevGridToBind);
+                _boundPrevGridTexture = prevGridToBind;
+            }
+
+            if (_distTexture != null && _boundDistTexture != _distTexture) {
+                GlobalShaderState.SetTexture(DistGridPropId, _distTexture);
+                _boundDistTexture = _distTexture;
+            }
         }
 
-        if (_boundGridTexture != _gridTexture) {
-            GlobalShaderState.SetTexture(WorldGridPropId, _gridTexture);
-            _boundGridTexture = _gridTexture;
-        }
-
-        if (_skyFadeStartedThisFrame) {
-            _skyFadeStartedThisFrame = false;
-        } else if (_skyFadeProgress < 1f && !Find.TickManager.Paused) {
-            var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
-            var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
-            _skyFadeProgress = MathF.Min(1f, _skyFadeProgress + dt * rate / DoorFadeDurationSec);
-        }
-
-        var prevGridToBind = _skyFadeProgress < 1f && _prevGridTexture?.GpuResource != null
-            ? _prevGridTexture
-            : _gridTexture;
-        if (_boundPrevGridTexture != prevGridToBind) {
-            GlobalShaderState.SetTexture(PrevWorldGridPropId, prevGridToBind);
-            _boundPrevGridTexture = prevGridToBind;
-        }
-
-        if (useRc) {
+        if (useRc && _gridTexture != null) {
             UpdateEmissiveGrid(s.PointLightRadiusScale);
             if (s.ProjectileLightsEnabled) {
                 CollectDynamicLights(s.PointLightRadiusScale);
@@ -656,11 +673,6 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         } else {
             GiWindowReady = false;
             DynamicLightCount = 0;
-        }
-
-        if (_distTexture != null && _boundDistTexture != _distTexture) {
-            GlobalShaderState.SetTexture(DistGridPropId, _distTexture);
-            _boundDistTexture = _distTexture;
         }
 
         var skyFadeT = _skyFadeProgress >= 1f
@@ -832,7 +844,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     }
 
     private void OnDoorStateChanged(Building_Door door) {
-        if (_fullGridDirty) {
+        if (_fullGridDirty || _gridTexture == null) {
             return;
         }
 

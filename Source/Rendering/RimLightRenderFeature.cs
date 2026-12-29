@@ -133,8 +133,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return false;
             }
 
-            return (s.LightingEnabled && s.PointLightsEnabled && comp.HasWater)
-                   || (s.RainWetnessEnabled && comp.GroundWetness > 0.001f)
+            return (s.LightingEnabled
+                    && s.PointLightsEnabled
+                    && s.PointLightIntensity > 0.001f
+                    && comp.HasWater
+                    && comp.GiWindowReady)
+                   || (s.RainWetnessEnabled && s.RainWetnessStrength > 0.001f && comp.GroundWetness > 0.001f)
                    || (s.DayNightGradingEnabled && s.DayNightGradingStrength > 0.001f && IsDayNightGradingActive(map));
         }
     }
@@ -202,6 +206,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 // render thread so water GI sheen always binds the current frame's target (after Feature 0's
                 // RcResolvePass/RcFadePass and any quality/aspect reallocation) with zero 1-frame lag.
                 if (usePointLights &&
+                    s.PointLightIntensity > 0.001f &&
                     comp.HasWater &&
                     comp.GiWindowReady &&
                     comp.WaterGridTexture?.GpuResource is { } wgGpu &&
