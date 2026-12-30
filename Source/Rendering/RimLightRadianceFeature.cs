@@ -3,7 +3,6 @@ using Brutal;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
 using Brutal.VulkanApi.Vma;
-using RimWorld.Planet;
 using Verse;
 using Waylith.Graphics;
 using Waylith.Rendering;
@@ -178,14 +177,13 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     }
 
     public object? CaptureFrame(in FrameTiming timing) {
-        if (!IsActive || Current.ProgramState != ProgramState.Playing || !WorldRendererUtility.DrawingMap) {
+        if (!IsActive || !RimLightPipeline.TryGetActiveMap(out var map)) {
             ResetState();
             return null;
         }
 
-        var map = Find.CurrentMap;
-        var comp = map?.GetComponent<RimLightMapComponent>();
-        if (map == null || comp == null) {
+        var comp = map.GetComponent<RimLightMapComponent>();
+        if (comp == null) {
             ResetState();
             return null;
         }

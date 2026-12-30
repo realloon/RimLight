@@ -1,7 +1,6 @@
 using System.Runtime.InteropServices;
 using Brutal.VulkanApi;
 using RimWorld;
-using RimWorld.Planet;
 using RimWorldWaylith.Rendering;
 using Verse;
 using Waylith.Graphics;
@@ -123,13 +122,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return true;
             }
 
-            if (Current.ProgramState != ProgramState.Playing || !WorldRendererUtility.DrawingMap) {
+            if (!RimLightPipeline.TryGetActiveMap(out var map)) {
                 return false;
             }
 
-            var map = Find.CurrentMap;
-            var comp = map?.GetComponent<RimLightMapComponent>();
-            if (map == null || comp == null) {
+            var comp = map.GetComponent<RimLightMapComponent>();
+            if (comp == null) {
                 return false;
             }
 
@@ -185,11 +183,10 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         var gradeHighB = 1f;
         var gradeSat = 1f;
 
-        if (Current.ProgramState == ProgramState.Playing && WorldRendererUtility.DrawingMap) {
-            var map = Find.CurrentMap;
+        if (RimLightPipeline.TryGetActiveMap(out var map)) {
             var cam = Find.Camera;
-            var comp = map?.GetComponent<RimLightMapComponent>();
-            if (map != null && cam != null && comp != null) {
+            var comp = map.GetComponent<RimLightMapComponent>();
+            if (cam != null && comp != null) {
                 var pos = cam.transform.position;
                 camCenterX = pos.x;
                 camCenterZ = pos.z;

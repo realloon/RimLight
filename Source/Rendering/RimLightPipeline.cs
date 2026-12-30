@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using RimWorld.Planet;
 using RimWorldWaylith.Imgui;
 using RimWorldWaylith.Rendering;
 using Verse;
@@ -25,4 +27,18 @@ internal static class RimLightPipeline {
     }
 
     public static void RequestShaderReload() => ShaderHotReloader.Current?.RequestReload();
+
+    // FrameRenderer.CaptureFrame runs on every Waylith frame including async LongEventHandler loads/exits,
+    // where ProgramState may flip to Playing before World.renderer or CurrentMap.generatorDef is ready.
+    public static bool TryGetActiveMap([NotNullWhen(true)] out Map? map) {
+        if (LongEventHandler.ShouldWaitForEvent
+            || Current.ProgramState != ProgramState.Playing
+            || Find.World?.renderer == null) {
+            map = null;
+            return false;
+        }
+
+        map = Find.CurrentMap;
+        return map is { generatorDef: not null } && WorldRendererUtility.DrawingMap;
+    }
 }
