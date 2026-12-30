@@ -1,6 +1,6 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using HarmonyLib;
 using RimWorld;
 using Unity.Collections;
 using Verse;
@@ -46,8 +46,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private static readonly int SunStylePropId = ShaderPropertyId.GetOrCreate("_RimLightSunStyle");
     private static readonly int CastVectPropId = ShaderPropertyId.GetOrCreate("_CastVect");
 
-    private static readonly AccessTools.FieldRef<GlowGrid, NativeList<GlowLight>> GlowLightsRef =
-        AccessTools.FieldRefAccess<GlowGrid, NativeList<GlowLight>>("lights");
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "lights")]
+    private static extern ref NativeList<GlowLight> GetGlowLights(GlowGrid grid);
 
     private static Texture2D? _boundGridTexture;
     private static Texture2D? _boundPrevGridTexture;
@@ -1008,7 +1008,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             return;
         }
 
-        var lights = GlowLightsRef(map.glowGrid);
+        var lights = GetGlowLights(map.glowGrid);
         var hasRawLights = lights.IsCreated && lights.Length > 0;
         if (!hasRawLights && _emissiveUploaded && !_hasStaticLights) {
             return;
