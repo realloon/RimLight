@@ -20,5 +20,6 @@ public sealed class RimLightMod : Mod {
 
     public override string SettingsCategory() => "RimLight";
 
-    public override void DoSettingsWindowContents(Rect inRect) => _settingsView.Draw(inRect, Settings);
+    public override void DoSettingsWindowContents(Rect inRect) =>
+        _settingsView.Draw(inRect, Settings, showMainButtonToggle: true);
 }

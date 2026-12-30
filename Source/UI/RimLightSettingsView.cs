@@ -8,14 +8,27 @@ using Verse;
 namespace RimLight.UI;
 
 internal sealed class RimLightSettingsView {
+    private const float TwoColumnThreshold = 600f;
+    private const float ColumnGap = 40f;
+    private static readonly Color HeaderDividerColor = new(1f, 1f, 1f, 0.16f);
+
     private Vector2 _scrollPosition;
     private float _scrollContentHeight = 400f;
 
-    public void Draw(Rect inRect, RimLightSettings settings) {
-        var topRect = new Rect(inRect.x, inRect.y, inRect.width, 28f);
-        var halfW = (topRect.width - 16f) * 0.5f;
+    public void Draw(Rect inRect, RimLightSettings settings, bool showMainButtonToggle = false) {
+        const float topHeight = 28f;
+        const float headerHeight = 48f;
+        const float bottomHeight = 46f;
+        const float resetButtonWidth = 116f;
+
+        var twoColumn = inRect.width >= TwoColumnThreshold;
+        var outerColWidth = twoColumn ? (inRect.width - ColumnGap) * 0.5f : inRect.width;
+        var outerRightX = outerColWidth + ColumnGap;
+
+        // Lock header/footer to inRect.width so the inner scrollbar never shifts them.
+        var enableWidth = twoColumn ? outerColWidth : MathF.Max(140f, inRect.width - resetButtonWidth - 12f);
         Widgets.CheckboxLabeled(
-            new Rect(topRect.x, topRect.y, halfW, topRect.height),
+            new Rect(inRect.x, inRect.y, enableWidth, topHeight),
             "RimLight_Enable".Translate(),
             ref settings.Enabled);
 
@@ -23,38 +36,84 @@ internal sealed class RimLightSettingsView {
             return;
         }
 
-        Widgets.CheckboxLabeled(
-            new Rect(topRect.x + halfW + 16f, topRect.y, halfW, topRect.height),
-            "RimLight_AdvancedMode".Translate(),
-            ref settings.AdvancedMode);
+        if (!settings.IsDefault()) {
+            var resetX = twoColumn ? inRect.x + outerRightX : inRect.xMax - resetButtonWidth;
+            if (Widgets.ButtonText(
+                    new Rect(resetX, inRect.y - 1f, resetButtonWidth, 30f),
+                    "RimLight_ResetDefaults".Translate())) {
+                settings.ResetDefaults();
+            }
+        }
 
-        const float bottomHeight = 42f;
-        var scrollY = inRect.y + 44f;
+#if DEBUG
+        if (twoColumn) {
+            const float reloadWidth = 116f;
+            if (Widgets.ButtonText(
+                    new Rect(inRect.xMax - reloadWidth, inRect.y - 1f, reloadWidth, 30f),
+                    "RimLight_ReloadShaders".Translate())) {
+                RimLightPipeline.RequestShaderReload();
+            }
+        }
+#endif
+
+        DrawDivider(inRect.x, inRect.y + topHeight + 8f, inRect.width);
+
+        var scrollY = inRect.y + headerHeight;
         var scrollOutRect = new Rect(
             inRect.x,
             scrollY,
             inRect.width,
             Math.Max(40f, inRect.height - (scrollY - inRect.y) - bottomHeight));
         var needsScroll = _scrollContentHeight > scrollOutRect.height;
+        var scrollContentWidth = scrollOutRect.width - (needsScroll ? 20f : 0f);
+        var scrollColWidth = twoColumn ? (scrollContentWidth - ColumnGap) * 0.5f : scrollContentWidth;
+        var scrollRightX = scrollColWidth + ColumnGap;
+
         var viewRect = new Rect(
             0f,
             0f,
-            scrollOutRect.width - (needsScroll ? 20f : 4f),
+            scrollContentWidth,
             Math.Max(_scrollContentHeight, scrollOutRect.height));
 
         Widgets.BeginScrollView(scrollOutRect, ref _scrollPosition, viewRect);
-        var list = new Listing_Standard { maxOneColumn = true };
-        list.Begin(new Rect(0f, 0f, viewRect.width, Math.Max(_scrollContentHeight, 4000f)));
+        var listHeight = Math.Max(_scrollContentHeight, 4000f);
 
-        DrawLightingSection(list, settings);
-        list.Gap(18f);
-        DrawPostProcessingSection(list, settings);
+        if (twoColumn) {
+            var left = new Listing_Standard { maxOneColumn = true };
+            left.Begin(new Rect(0f, 0f, scrollColWidth, listHeight));
+            DrawLightingSection(left, settings);
+            var leftHeight = left.CurHeight;
+            left.End();
 
-        _scrollContentHeight = list.CurHeight + 8f;
-        list.End();
+            var right = new Listing_Standard { maxOneColumn = true };
+            right.Begin(new Rect(scrollRightX, 0f, scrollColWidth, listHeight));
+            DrawPostProcessingSection(right, settings);
+            var rightHeight = right.CurHeight;
+            right.End();
+
+            _scrollContentHeight = MathF.Max(leftHeight, rightHeight) + 8f;
+        } else {
+            var list = new Listing_Standard { maxOneColumn = true };
+            list.Begin(new Rect(0f, 0f, scrollContentWidth, listHeight));
+
+            DrawLightingSection(list, settings);
+            list.Gap(18f);
+            DrawPostProcessingSection(list, settings);
+            if (showMainButtonToggle) {
+                list.Gap(18f);
+                list.CheckboxLabeled(
+                    "RimLight_ShowMainButton".Translate(),
+                    ref settings.ShowMainButton,
+                    "RimLight_ShowMainButton_Tooltip".Translate());
+            }
+
+            _scrollContentHeight = list.CurHeight + 8f;
+            list.End();
+        }
+
         Widgets.EndScrollView();
 
-        DrawFooter(inRect, settings);
+        DrawFooter(inRect, settings, twoColumn, outerColWidth, outerRightX, showMainButtonToggle);
     }
 
     private static void DrawLightingSection(Listing_Standard list, RimLightSettings settings) {
@@ -142,20 +201,50 @@ internal sealed class RimLightSettingsView {
         }
     }
 
-    private static void DrawFooter(Rect inRect, RimLightSettings settings) {
-        var buttonY = inRect.yMax - 30f;
-        var buttonWidth = Math.Min(150f, (inRect.width - 12f) * 0.5f);
+    private static void DrawFooter(
+        Rect inRect,
+        RimLightSettings settings,
+        bool twoColumn,
+        float outerColWidth,
+        float outerRightX,
+        bool showMainButtonToggle) {
+        var toggleY = inRect.yMax - 28f;
+        DrawDivider(inRect.x, toggleY - 10f, inRect.width);
 
-        if (Widgets.ButtonText(new Rect(inRect.x, buttonY, buttonWidth, 30f), "RimLight_ResetDefaults".Translate())) {
-            settings.ResetDefaults();
-        }
-
+        var leftWidth = outerColWidth;
 #if DEBUG
-        var reloadRect = new Rect(inRect.xMax - buttonWidth, buttonY, buttonWidth, 30f);
-        if (Widgets.ButtonText(reloadRect, "RimLight_ReloadShaders".Translate())) {
-            RimLightPipeline.RequestShaderReload();
+        if (!twoColumn) {
+            const float reloadWidth = 110f;
+            leftWidth = MathF.Max(140f, inRect.width - reloadWidth - 12f);
+            if (Widgets.ButtonText(
+                    new Rect(inRect.xMax - reloadWidth, toggleY - 1f, reloadWidth, 30f),
+                    "RimLight_ReloadShaders".Translate())) {
+                RimLightPipeline.RequestShaderReload();
+            }
         }
 #endif
+
+        Widgets.CheckboxLabeled(
+            new Rect(inRect.x, toggleY, leftWidth, 28f),
+            "RimLight_AdvancedMode".Translate(),
+            ref settings.AdvancedMode);
+
+        if (twoColumn && showMainButtonToggle) {
+            var toggleRect = new Rect(inRect.x + outerRightX, toggleY, outerColWidth, 28f);
+            if (Mouse.IsOver(toggleRect)) {
+                Widgets.DrawHighlight(toggleRect);
+            }
+
+            TooltipHandler.TipRegion(toggleRect, "RimLight_ShowMainButton_Tooltip".Translate());
+            Widgets.CheckboxLabeled(toggleRect, "RimLight_ShowMainButton".Translate(), ref settings.ShowMainButton);
+        }
+    }
+
+    private static void DrawDivider(float x, float y, float width) {
+        var prevColor = GUI.color;
+        GUI.color = HeaderDividerColor;
+        Widgets.DrawLineHorizontal(x, y, width);
+        GUI.color = prevColor;
     }
 
     private static void DrawQualitySlider(Listing_Standard list, ref RimLightGiQuality quality) {

@@ -3,6 +3,8 @@
 
   <RimLight_Enable>Enable RimLight</RimLight_Enable>
   <RimLight_AdvancedMode>Advanced settings</RimLight_AdvancedMode>
+  <RimLight_ShowMainButton>Quick-adjust button</RimLight_ShowMainButton>
+  <RimLight_ShowMainButton_Tooltip>Show a RimLight button on the bottom main bar for live in-game tuning.</RimLight_ShowMainButton_Tooltip>
 
   <RimLight_LightingEnabled>Global lighting</RimLight_LightingEnabled>
   <RimLight_SkyLightEnabled>Celestial lighting</RimLight_SkyLightEnabled>

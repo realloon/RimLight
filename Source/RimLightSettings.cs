@@ -11,6 +11,7 @@ public enum RimLightGiQuality {
 public sealed class RimLightSettings : ModSettings {
     private const bool DefaultEnabled = true;
     private const bool DefaultAdvancedMode = false;
+    private const bool DefaultShowMainButton = false;
 
     private const bool DefaultLightingEnabled = true;
     private const bool DefaultSkyLightEnabled = true;
@@ -46,6 +47,7 @@ public sealed class RimLightSettings : ModSettings {
 
     public bool Enabled = DefaultEnabled;
     public bool AdvancedMode = DefaultAdvancedMode;
+    public bool ShowMainButton = DefaultShowMainButton;
 
     public bool LightingEnabled = DefaultLightingEnabled;
     public bool SkyLightEnabled = DefaultSkyLightEnabled;
@@ -78,6 +80,38 @@ public sealed class RimLightSettings : ModSettings {
     public float Vignette = DefaultVignette;
     public bool DayNightGradingEnabled = DefaultDayNightGradingEnabled;
     public float DayNightGradingStrength = DefaultDayNightGradingStrength;
+
+    public bool IsDefault() =>
+        Enabled == DefaultEnabled
+        && LightingEnabled == DefaultLightingEnabled
+        && SkyLightEnabled == DefaultSkyLightEnabled
+        && NearlyEqual(SkyLightIntensity, DefaultSkyLightIntensity)
+        && NearlyEqual(NightDarkness, DefaultNightDarkness)
+        && NearlyEqual(IndoorAmbient, DefaultIndoorAmbient)
+        && SunShadowsEnabled == DefaultSunShadowsEnabled
+        && NearlyEqual(SunShadowStrength, DefaultSunShadowStrength)
+        && NearlyEqual(SunShadowSoftness, DefaultSunShadowSoftness)
+        && NearlyEqual(DawnDuskTint, DefaultDawnDuskTint)
+        && RainWetnessEnabled == DefaultRainWetnessEnabled
+        && NearlyEqual(RainWetnessStrength, DefaultRainWetnessStrength)
+        && PointLightsEnabled == DefaultPointLightsEnabled
+        && GiQuality == DefaultGiQuality
+        && NearlyEqual(PointLightIntensity, DefaultPointLightIntensity)
+        && NearlyEqual(PointLightRadiusScale, DefaultPointLightRadiusScale)
+        && NearlyEqual(IndirectBounce, DefaultIndirectBounce)
+        && ProjectileLightsEnabled == DefaultProjectileLightsEnabled
+        && BloomEnabled == DefaultBloomEnabled
+        && NearlyEqual(BloomIntensity, DefaultBloomIntensity)
+        && NearlyEqual(BloomThreshold, DefaultBloomThreshold)
+        && NearlyEqual(BloomRadius, DefaultBloomRadius)
+        && TonemapEnabled == DefaultTonemapEnabled
+        && NearlyEqual(Exposure, DefaultExposure)
+        && NearlyEqual(Warmth, DefaultWarmth)
+        && NearlyEqual(Vignette, DefaultVignette)
+        && DayNightGradingEnabled == DefaultDayNightGradingEnabled
+        && NearlyEqual(DayNightGradingStrength, DefaultDayNightGradingStrength);
+
+    private static bool NearlyEqual(float a, float b) => MathF.Abs(a - b) <= 0.0001f;
 
     public void ResetDefaults() {
         Enabled = DefaultEnabled;
@@ -118,6 +152,7 @@ public sealed class RimLightSettings : ModSettings {
     public override void ExposeData() {
         Scribe_Values.Look(ref Enabled, nameof(Enabled), DefaultEnabled);
         Scribe_Values.Look(ref AdvancedMode, nameof(AdvancedMode));
+        Scribe_Values.Look(ref ShowMainButton, nameof(ShowMainButton));
 
         Scribe_Values.Look(ref LightingEnabled, nameof(LightingEnabled), DefaultLightingEnabled);
         Scribe_Values.Look(ref SkyLightEnabled, nameof(SkyLightEnabled), DefaultSkyLightEnabled);

@@ -3,6 +3,8 @@
 
   <RimLight_Enable>启用 RimLight</RimLight_Enable>
   <RimLight_AdvancedMode>进阶设置</RimLight_AdvancedMode>
+  <RimLight_ShowMainButton>快捷调整</RimLight_ShowMainButton>
+  <RimLight_ShowMainButton_Tooltip>在底部主栏显示 RimLight 按钮，方便在游戏中实时预览并微调效果。</RimLight_ShowMainButton_Tooltip>
 
   <RimLight_LightingEnabled>全局光照</RimLight_LightingEnabled>
   <RimLight_SkyLightEnabled>天体光照</RimLight_SkyLightEnabled>

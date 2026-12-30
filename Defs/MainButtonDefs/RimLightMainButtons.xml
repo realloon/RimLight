@@ -1,13 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Defs>
-
   <MainButtonDef>
     <defName>RimLight_Panel</defName>
     <label>RimLight</label>
     <description>Open the live RimLight lighting and visual tuning window.</description>
     <workerClass>RimLight.UI.RimLightMainButtonWorker</workerClass>
     <order>450</order>
-    <validWithoutMap>false</validWithoutMap>
   </MainButtonDef>
-
 </Defs>
