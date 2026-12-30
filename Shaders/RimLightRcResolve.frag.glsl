@@ -3,15 +3,11 @@
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 
-// Cascade 0 in Direction-Major layout (e.g. 512x256 -> 2x2 angle blocks of 256x128 probes)
-layout(set = 0, binding = 0) uniform sampler2D _Cascade0;
-// Exact 1-tile map grid (.g > 0.5 = solid wall/closed door) for zero-bias symmetric wall classification
-layout(set = 0, binding = 1) uniform sampler2D _WorldGrid;
+layout(set = 0, binding = 0) uniform sampler2D _Cascade0;  // Direction-Major 2x2 angle blocks
+layout(set = 0, binding = 1) uniform sampler2D _WorldGrid; // .g > 0.5 = wall/closed door
 
-// World bounds welded into the extra top metadata row (y == probeSide.y) of _RimLightGI
-// so LightOverlay and _PrevGI always read the exact bounds matching the bound VkImage.
 layout(push_constant) uniform Push {
-    vec4 bounds; // xy = originXZ, zw = spanXZ (exact integers, bit-exact in float16)
+    vec4 bounds; // xy = originXZ, zw = spanXZ (embedded into top metadata row y == probeSide.y)
 } pc;
 
 bool isWallWorld(vec2 worldPos, ivec2 mapSize) {
@@ -50,14 +46,12 @@ void main() {
     ivec2 p = clamp(rawP, ivec2(0), probeSide - 1);
     vec4 center = sampleProbeIrradiance(p, probeSide, mapSize);
 
-    // Keep solid wall probes zeroed so room light never bleeds across 1-tile walls
     if (center.a < 0.5) {
         outColor = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    // Gentle wall-aware 3x3 tent filter smooths Cascade 0's 4-ray near-field pattern right beside torches.
-    // Diagonal taps are gated on BOTH adjacent cardinal probes being open air to prevent diagonal corner bleed.
+    // Wall-aware 3x3 tent filter smooths Cascade 0's 4-ray near-field; diagonal taps require both cardinals open.
     vec3 sum = center.rgb * 4.0;
     float wSum = 4.0;
 

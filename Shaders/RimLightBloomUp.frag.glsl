@@ -14,7 +14,6 @@ layout(push_constant) uniform Push {
 void main() {
     vec2 tLow = (1.0 / vec2(textureSize(_LowMip, 0))) * pc.params.x;
 
-    // 9-tap tent filter for smooth, artifact-free multi-scale optical bloom upsampling
     vec3 low = textureLod(_LowMip, vUv, 0.0).rgb * 4.0;
     low += (
         textureLod(_LowMip, vUv + vec2(-tLow.x,    0.0), 0.0).rgb +

@@ -26,8 +26,7 @@ void main() {
     vec3 srgb = max(textureLod(_SceneTex, vUv, 0.0).rgb, vec3(0.0));
     vec3 lin = pow(srgb, vec3(2.2));
 
-    // High-threshold screen highlight extraction catches bright sparks/explosions/flame tips
-    // while keeping daytime snow and pale stone floors crisp and haze-free.
+    // Screen highlight extraction (threshold keeps daytime snow/stone clean).
     float brightness = max(lin.r, max(lin.g, lin.b));
     float threshold = max(pc.p0.x, 0.0001);
     float knee = clamp(pc.p0.y, 0.0001, threshold);
@@ -37,8 +36,7 @@ void main() {
     float contribution = max(soft, brightness - threshold) / max(brightness, 0.00001);
     vec3 bloomSeed = lin * max(contribution, 0.0);
 
-    // Light-driven HDR point seed at each glower's cell center; the 7-level pyramid turns this
-    // into a broad, translucent optical veiling glare that wraps naturally around the lamp and nearby air.
+    // Light-driven HDR seed at each glower center for optical veiling glare.
     if (pc.p0.w > 0.5 && pc.p2.z > 0.001) {
         float visible = smoothstep(0.004, 0.04, max(srgb.r, max(srgb.g, srgb.b)));
         if (visible > 0.001) {

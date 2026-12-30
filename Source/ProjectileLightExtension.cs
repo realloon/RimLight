@@ -5,10 +5,13 @@ using Verse;
 
 namespace RimLight;
 
-// Uses DefModExtension (instead of a separate Def) so third-party mods can opt in via MayRequire
-// without cross-mod duplicate resolution; omits a per-projectile radius because RC emitter disk
-// size is governed by the cascade Nyquist penumbra bound rather than arbitrary per-def radii.
+/// <summary>
+/// Attaches a dynamic Radiance Cascades light to a projectile <see cref="ThingDef"/>.
+/// </summary>
 public sealed class ProjectileLightExtension : DefModExtension {
+    /// <summary>Light color in sRGB.</summary>
     public Color color = Color.white;
+
+    /// <summary>Relative light intensity (typical range 0.3–1.2).</summary>
     public float intensity = 0.60f;
 }

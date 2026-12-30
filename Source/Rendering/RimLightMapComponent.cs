@@ -150,12 +150,11 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 ? MathF.Min(target, _groundWetness + 0.0014f)
                 : MathF.Max(target, _groundWetness - 0.0004f);
         } else if (_groundWetness > 0f) {
-            // Dry gently over ~1.4 game hours after rain stops so courtyards stay cozy and damp briefly
+            // Dry gently over ~1.4 game hours after rain stops.
             _groundWetness = MathF.Max(0f, _groundWetness - 0.00028f);
         }
 
-        // Poll O(1) SnowGrid.TotalDepth so snowmelt (e.g. warm rain) and manual snow clearing
-        // refresh the wetness mask promptly, not only during active snowfall.
+        // Poll O(1) TotalDepth so snowmelt and manual clearing refresh the wetness mask too.
         if (++_snowRefreshTicks >= 60) {
             _snowRefreshTicks = 0;
             if (MathF.Abs(map.snowGrid.TotalDepth - _lastTotalSnow) > 0.1f) {
@@ -177,8 +176,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _hasFullDirtyBounds = false;
     }
 
-    // Treat always-passable transparent doors (e.g. Odyssey VacBarrier, where FreePassage is true while Open stays
-    // false) identically to open doors so they never block sky bounce, sun shadows, or point-light GI.
+    // Always-passable doors (e.g. Odyssey VacBarrier) keep Open == false while FreePassage == true.
     private static bool IsOpenDoor(Building? edifice) =>
         edifice is Building_Door { Open: true } or Building_Door { FreePassage: true };
 
@@ -231,7 +229,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             _skyLightRaw[i] = roof == null ? 1f : 0f;
         }
 
-        // Light up exterior wall/rock tops facing any unroofed neighbor (including diagonal cliff corners & thick mountain edges)
+        // Light exterior wall/rock tops touching unroofed sky.
         for (var z = 0; z < height; z++) {
             var row = z * width;
             for (var x = 0; x < width; x++) {
@@ -287,10 +285,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
     }
 
-    // Fast incremental path for frequent colonist door open/close events:
-    // - Roofed interior doors (e.g. kitchen <-> freezer) update only 1 cell with zero sky BFS and zero distance-field rebuild.
-    // - Exterior doors re-propagate sky bounce only inside a local +/-10 tile patch instead of the full map.
-    // - Off-screen doors update _gridTexture without invalidating the active GI window cache.
+    // Incremental door path: interior doors touch 1 cell; exterior doors update a +/-10 tile sky patch.
     private void ApplyDirtyDoors() {
         var width = map.Size.x;
         var height = map.Size.z;
@@ -393,8 +388,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             SmoothSkyLightRegion(sMinX, sMinZ, sMaxX, sMaxZ, width, height, updatePixels: true);
         }
 
-        // Double-buffer swap on exterior door close preserves the pre-close sky spill in _prevGridTexture
-        // with zero extra Texture2D.Apply() calls so LightOverlay can fade the doorway beam out smoothly.
+        // Swap double-buffer on exterior door close so LightOverlay can fade pre-close sky spill with zero extra Apply().
         if (anyDoorClosed && hasSkyDirty && _prevGridTexture != null) {
             (_prevGridTexture, _gridTexture) = (_gridTexture, _prevGridTexture);
             _skyFadeProgress = 0f;
@@ -474,7 +468,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                         best = MathF.Max(best, _skyLightRaw[idx + width] * SkyCardinalDecay);
                     }
 
-                    // Diagonal bounce only through non-blocked corner pairs (prevents leaking diagonally past wall corners)
+                    // Gate diagonal bounce on both adjacent cardinals to prevent wall-corner leaks.
                     if (openLeft && openDown && !_blockLight[idx - width - 1]) {
                         best = MathF.Max(best, _skyLightRaw[idx - width - 1] * SkyDiagonalDecay);
                     }
@@ -498,8 +492,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             if (fullMap) {
                 (_skyLightRaw, _skyLightScratch) = (_skyLightScratch, _skyLightRaw);
             } else {
-                // Copy only the dirty patch back instead of swapping array references so _skyLightRaw
-                // stays intact outside the patch and its outer ring preserves spill from distant doorways.
+                // Copy back only the dirty patch so distant doorways' sky spill stays intact in _skyLightRaw.
                 var spanLen = x1 - x0 + 1;
                 for (var z = z0; z <= z1; z++) {
                     var start = z * width + x0;
@@ -766,8 +759,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 continue;
             }
 
-            // Filter by waterDepthMaterial != null so muddy Marsh (which tags Water but uses FadeRough land
-            // shading) is excluded while all real open water (lakes, rivers, oceans, toxic/flood water) matches.
+            // Filter by waterDepthMaterial so Marsh (tagged Water, land-shaded) is excluded.
             if (terrain.waterDepthMaterial != null) {
                 var depth = terrain.passability == Traversability.Impassable
                     ? (byte)255
@@ -800,7 +792,6 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                     continue;
                 }
 
-                // 3x3 smoothed water presence gives an organic shoreline fade without boxy tile seams
                 var sum = 4;
                 var wTotal = 4;
                 for (var dz = -1; dz <= 1; dz++) {
@@ -900,18 +891,15 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var viewW = Math.Max(view.Width, 1);
         var viewH = Math.Max(view.Height, 1);
 
-        // Aspect-matched power-of-2 cascade targets (e.g. 512x256 wide, 512x512 square, 256x512 tall) halve
-        // GPU pixels on widescreen with zero on-screen quality loss, keep both axes divisible by 2^numCascades
-        // with isotropic texelWorld, and keep a pan margin so small moves hit GI cache.
+        // Aspect-matched power-of-2 cascades keep texelWorld isotropic while halving GPU work on widescreen.
         var (nextCascadeW, nextCascadeH) = PickCascadeResolution(viewW, viewH, baseSize);
 
-        // Effective major-axis span guarantees both axes fit inside their isotropic world extents.
         var effectiveSpan = MathF.Max(
             viewW * (baseSize / (float)nextCascadeW),
             viewH * (baseSize / (float)nextCascadeH));
         var prevMajorSpan = MathF.Max(GiSpanX, GiSpanZ);
 
-        // 4-tier major span (64 / 96 / 128 / 256) with hysteresis so close zoom stays in 64 and mid-zoom uses 96.
+        // 4-tier span (64/96/128/256) with hysteresis to prevent zoom-boundary thrashing.
         float nextMajorSpan;
         if (!_giWindowInit) {
             nextMajorSpan = effectiveSpan <= 50f ? 64f :
@@ -934,9 +922,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var nextSpanX = nextMajorSpan * (nextCascadeW / (float)baseSize);
         var nextSpanZ = nextMajorSpan * (nextCascadeH / (float)baseSize);
 
-        // Enforce 1-tile wall Nyquist floor (probeWorld <= 1.0 tile): at 256-tile max zoom-out,
-        // a 256-base cascade (128 GI probes -> 2.0 tiles/probe) would skip 1-tile walls entirely,
-        // so promote Performance mode to 512 only at the 256-tile zoom-out tier.
+        // Keep probeWorld <= 1.0 tile so 1-tile walls are never skipped (promotes Performance 256 -> 512 at 256-tile span).
         if (baseSize < 512 && nextMajorSpan > 128f) {
             nextCascadeW *= 2;
             nextCascadeH *= 2;
@@ -1125,7 +1111,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         var fogGrid = map.fogGrid;
         var scalePower = MathF.Pow(MathF.Max(radiusScale, 0.5f), 1.35f);
         var texelWorld = GiSpanX / GiCascadeW;
-        // Match static emitter disk radius so stamped dynamic lights satisfy the exact same RC Penumbra condition.
+        // Match static emitter disk radius so dynamic lights satisfy the RC penumbra bound.
         var diskRadius = Math.Clamp(MathF.Max(0.36f, texelWorld * 1.9f), 0.36f, 0.48f);
 
         var count = 0;

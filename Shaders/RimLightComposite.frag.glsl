@@ -38,8 +38,7 @@ vec3 AgxDefaultContrastApprox(vec3 x) {
            - 0.00232;
 }
 
-// Minimal AgX (Troy Sobotka / Benjamin Wrensch) with Blender-style Punchy look, outputting display sRGB.
-// Inset/outset rotations prevent per-channel hue skew when intense colored GI lights mix.
+// Minimal AgX with Punchy look, calibrated to RimWorld's SDR [0..1] + Bloom range.
 vec3 AgxFilmSrgb(vec3 val) {
     const mat3 agxMat = mat3(
         vec3(0.842479062253094,  0.0423282422610123, 0.0423756549057051),
@@ -51,8 +50,6 @@ vec3 AgxFilmSrgb(vec3 val) {
         vec3(-0.0980208811401368,  1.15190312990417,   -0.0980434501171241),
         vec3(-0.0990297440797205, -0.0989611768448433,  1.15107367264116)
     );
-    // Calibrated to RimWorld's SDR [0..1] + Bloom (~0..4) working range rather than cinema 16-stop HDR
-    // so shadows stay crisp and bright daylight stays vivid without a shadow-lifting pre-boost.
     const float minEv = -11.2;
     const float maxEv = 2.0;
 
@@ -61,7 +58,6 @@ vec3 AgxFilmSrgb(vec3 val) {
     val = (val - minEv) / (maxEv - minEv);
     val = clamp(AgxDefaultContrastApprox(val), 0.0, 1.0);
 
-    // Punchy look in AgX log-encoded display space (crisp shadow contrast with clean AgX hue roll-off)
     val = pow(max(val, vec3(1e-7)), vec3(1.35));
     float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
     val = luma + 1.15 * (val - luma);
@@ -96,9 +92,7 @@ vec3 sampleAirGI(vec2 pos, vec2 giOrigin, vec2 invSpan, int giH) {
     return gi.a > 0.001 ? gi.rgb / gi.a : vec3(0.0);
 }
 
-// Shared surface pass for exposed ground & water (zero extra render passes / RTs):
-// - On open water: ~3-5% physical Fresnel GI sheen modulated by vanilla flow-mapped ripples
-// - On unroofed wet land/floors: color-only porous darkening and chroma enrichment
+// Exposed ground/water surface pass: Fresnel GI sheen on open water, color-only damp darkening on unroofed land.
 vec3 applySurfaceEffects(vec3 baseLin) {
     bool doWater = pc.p1.z > 0.5 && pc.p1.w > 0.001;
     bool doWet = pc.p3.w > 0.001;
@@ -121,7 +115,6 @@ vec3 applySurfaceEffects(vec3 baseLin) {
     ivec2 cell = ivec2(floor(worldXZ));
     vec4 cellWater = texelFetch(_WaterGrid, cell, 0);
 
-    // 1. Open water GI Fresnel sheen
     if (cellWater.r >= 0.05) {
         if (!doWater) {
             return baseLin;
@@ -166,8 +159,6 @@ vec3 applySurfaceEffects(vec3 baseLin) {
         return baseLin + gi * (fresnel * waveMod * shoreFade);
     }
 
-    // 2. Unroofed outdoor rain dampness: pure porous albedo darkening and chroma enrichment only
-    // (no additive sky/GI sheen, no fake standing puddles; indoor roofed floors stay 100% dry).
     if (!doWet) {
         return baseLin;
     }
@@ -188,13 +179,11 @@ vec3 applySurfaceEffects(vec3 baseLin) {
     float isFloor = smoothstep(0.74, 0.96, smoothSurf.b);
     float roofEdge = smoothstep(0.30, 0.80, textureLod(_WorldGrid, worldXZ / mapSizeF, 0.0).r);
 
-    // Gentle world-locked dampness variation keeps large terrain patches organic rather than flat-tinted
     float dampVar = valueNoise2D(worldXZ * 0.26 + vec2(11.3, 4.7)) * 0.70
                   + valueNoise2D(worldXZ * 0.65 - vec2(5.1, 19.4)) * 0.30;
     float dampAmount = wetness * roofEdge * wetEligible * mix(0.84, 1.0, dampVar);
 
-    // Porous wet darkening + rich chroma shift (linear across 0..1.5 so mid-strength and 100%..150%
-    // both respond smoothly without quadratic falloff or early saturation).
+    // Linear across wetness 0..1.5 so 50% is half-strength and 100%..150% deepens without clipping early.
     float baseDarken = mix(0.26, 0.22, isFloor);
     float darkFactor = max(0.55, 1.0 - baseDarken * dampAmount);
     vec3 res = baseLin * darkFactor;
@@ -211,12 +200,10 @@ void main() {
     vec3 bloom = max(textureLod(_BloomTex, vUv, 0.0).rgb, vec3(0.0));
     lin += bloom * pc.p0.x;
 
-    // Subtle white-balance warmth shift in linear space
     float warmth = pc.p1.x;
     vec3 balance = vec3(1.0 + warmth * 0.25, 1.0 + warmth * 0.05, 1.0 - warmth * 0.25);
     lin *= max(balance, vec3(0.1));
 
-    // Dynamic day/night split-toning (time-aware shadow/highlight grading)
     if (pc.p4.w > 0.5) {
         float gradeLuma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
         float lightW = smoothstep(0.06, 0.28, sqrt(max(gradeLuma, 0.0)));
@@ -227,15 +214,12 @@ void main() {
         }
     }
 
-    // Exposure
     lin *= pc.p0.y;
 
-    // Optional AgX filmic tonemap
     vec3 outRgb = pc.p0.z > 0.5
         ? AgxFilmSrgb(lin)
         : pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
 
-    // Subtle edge vignette
     float vigStrength = pc.p0.w;
     if (vigStrength > 0.001) {
         vec2 centered = vUv * 2.0 - 1.0;
@@ -244,7 +228,7 @@ void main() {
         outRgb *= vig;
     }
 
-    // Preserve RimWorld's vanilla ColorCorrectionCurves saturation
+    // Vanilla ColorCorrectionCurves saturation
     float lum = dot(outRgb, vec3(0.22, 0.707, 0.071));
     outRgb = clamp(mix(vec3(lum), outRgb, pc.p1.y), 0.0, 1.0);
 

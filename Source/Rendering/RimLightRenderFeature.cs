@@ -202,9 +202,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                     emissiveGrid = comp.EmissiveGridTexture?.GpuResource;
                 }
 
-                // Defer reading _RimLightGI / _WaterOutputTex GpuResource to CompositeGradePass.Record on the
-                // render thread so water GI sheen always binds the current frame's target (after Feature 0's
-                // RcResolvePass/RcFadePass and any quality/aspect reallocation) with zero 1-frame lag.
+                // Defer GpuResource lookup to RenderThread so CompositeGradePass binds Feature 0's current-frame GI.
                 if (usePointLights &&
                     s.PointLightIntensity > 0.001f &&
                     comp.HasWater &&
@@ -305,16 +303,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         var curSkyGlow = Math.Clamp(map.skyManager.CurSkyGlow, 0f, 1f);
         var dayPercent = GenLocalDate.DayPercent(map);
 
-        // Smooth periodic morning (0) <-> evening (1) blend with zero discontinuity across noon or midnight.
         var duskBlend = 0.5f - 0.5f * MathF.Sin(dayPercent * MathF.Tau);
 
-        // Twilight bell peaks across RimWorld's horizon transition (celestialGlow ~0.35..0.62) where vanilla
-        // shadow strength dips to 0, then hands off smoothly to LightOverlay's directional sunlit/shadow tint.
+        // Peaks across the horizon window (~0.35..0.62) where vanilla shadow strength dips to 0.
         var twilightRaw = SmoothStep(0.04f, 0.35f, celestialGlow) * (1f - SmoothStep(0.62f, 0.94f, celestialGlow));
 
-        // Attenuate golden-hour warmth during precipitation or eclipses. Do NOT use CurSky.colors.shadow here:
-        // even vanilla Clear weather sets skyColorsDusk.shadow to (0.955, 0.886, 0.914), which would falsely
-        // crush clear sunset atmosphere.
+        // Do not use CurSky.colors.shadow for clarity: Clear dusk sets shadow to ~0.91 luma.
         var precip = Math.Clamp(MathF.Max(map.weatherManager.RainRate, map.weatherManager.SnowRate), 0f, 1f);
         var eclipseClarity = Math.Clamp(curSkyGlow / MathF.Max(celestialGlow, 0.05f), 0f, 1f);
         var sunClarity = eclipseClarity * (1f - 0.65f * precip);
@@ -327,8 +321,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             return (1f, 1f, 1f, 1f, 1f, 1f, 1f, 0f);
         }
 
-        // Dawn: fresh rosy-peach sunrise + crisp misty blue-lavender shadows (distinct from vanilla's orange dusk)
-        // Dusk: rich golden-amber sunset + deep twilight indigo-violet shadows
+        // Dawn (rose-peach / cool mist) -> Dusk (amber / indigo)
         var twShadowR = Lerp(0.76f, 0.78f, duskBlend);
         var twShadowG = Lerp(0.88f, 0.80f, duskBlend);
         var twShadowB = Lerp(1.32f, 1.30f, duskBlend);
@@ -337,7 +330,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         var twHighB = Lerp(0.96f, 0.64f, duskBlend);
         var twSat = Lerp(1.05f, 1.10f, duskBlend);
 
-        // Night: cool moonlit indigo shadows while keeping bright indoor firelight/lamps cozy and warm
+        // Night (cool indigo shadows, warm indoor highlights)
         const float nShadowR = 0.76f;
         const float nShadowG = 0.88f;
         const float nShadowB = 1.28f;
@@ -458,8 +451,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 return;
             }
 
-            // Transition MapMainPass reverse-Z depth outside the swapchain render pass so CompositeGradePass
-            // can mask upright 3D cutouts (pawns, trees, walls, furniture) for water GI sheen and rain wetness.
+            // Transition reverse-Z depth outside the swapchain pass so CompositeGradePass can mask 3D cutouts.
             if ((snapshot.WaterSheenActive || snapshot.WetnessActive) && scene.HasDepth && scene.Depth != null) {
                 var depthAspect = scene.DepthFormat is VkFormat.D24UNormS8UInt
                     or VkFormat.D32SFloatS8UInt
@@ -578,8 +570,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
             for (var m = MipCount - 2; m >= 0; m--) {
                 var lowSrc = m == MipCount - 2 ? owner._downMips[frame, MipCount - 1] : owner._upMips[frame, m + 1];
-                // Keep m = 0, 1 as pure tent upsamples (scatter = 1.0) so bloom is composed strictly of broad
-                // optical veiling glare (mips 2..6) rather than a dense unblurred dot stamped on the tile center.
+                // Keep m = 0, 1 as pure tent upsamples so bloom stays broad optical glare (mips 2..6).
                 var push = new UpsamplePush {
                     TentRadius = tentRadius,
                     Scatter = m <= 1 ? 1.0f : broadScatter

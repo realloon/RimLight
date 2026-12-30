@@ -16,19 +16,17 @@ layout(set = 2, binding = 0) uniform MaterialUniforms {
 layout(set = 2, binding = 1) uniform sampler2D _RimLightWorldGrid;
 
 void main() {
-    // Vanilla path when RimLight lighting takeover is disabled
     if (u._RimLightLighting.x < 0.5) {
         outColor = vColor;
         return;
     }
 
-    // No sun shadows when sky lighting is disabled (Step 1 pitch-black mode)
     if (u._RimLightLighting.y < 0.5) {
         outColor = vec4(1.0);
         return;
     }
 
-    // Suppress tree/furniture sun shadows inside roofed interiors
+    // Suppress drop shadows under roofs.
     ivec2 mapSize = textureSize(_RimLightWorldGrid, 0);
     ivec2 cell = ivec2(floor(vWorldPos.xz));
     if (cell.x >= 0 && cell.y >= 0 && cell.x < mapSize.x && cell.y < mapSize.y) {
@@ -44,7 +42,7 @@ void main() {
         return;
     }
 
-    // Blend tree/pawn/furniture drop shadows seamlessly with RimLight's cool sky-tinted sun shadows
+    // Match tree/pawn/furniture drop shadows to RimLight's cool sky-tinted sun shadows.
     float vanillaDark = clamp(1.0 - dot(vColor.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
     float contrast = u._RimLightSunStyle.x;
     float tintStrength = u._RimLightSunStyle.z * clamp(u._RimLightSun.w, 0.0, 1.0);

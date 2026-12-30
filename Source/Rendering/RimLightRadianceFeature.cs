@@ -243,9 +243,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
 
         var paused = Find.TickManager.Paused;
         var dynCount = comp.DynamicLightCount;
-        // Converge 4 frames on static changes so 1-bounce indirect wall reflection settles before sleeping at 0 ms;
-        // re-evaluate every render frame while projectiles move (RimWorld interpolates ExactPosition per frame, so
-        // tick throttling causes visible lag) and 3 trailing frames to clear residual projectile bounce.
+        // Converge 4 frames for 1-bounce stability before sleeping; update every frame while projectiles move
+        // (ExactPosition interpolates per frame) plus 3 trailing frames to clear residual bounce.
         if (sceneChanged) {
             _convergeFrames = s.IndirectBounce > 0.001f ? 4 : 1;
         }
@@ -273,9 +272,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             ? 1f
             : _giFadeProgress * _giFadeProgress * (3f - 2f * _giFadeProgress);
 
-        // Reuse the cached GPU GI target when steady (or paused mid-fade with nothing changing: 0.00 ms GPU, 0 alloc).
-        // DoorClosedVersion always increments alongside WorldGridVersion (sceneChanged => _convergeFrames >= 1),
-        // so captureFadeSource is guaranteed false here.
+        // Reuse cached GI when steady; DoorClosedVersion always bumps WorldGridVersion, so captureFadeSource is false here.
         if (_convergeFrames <= 0) {
             if (!_fadeDisplayActive) {
                 return null;
@@ -348,7 +345,6 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     }
 
     public void OnRenderTargetRebuilt(IRenderTarget renderTarget) {
-        // RC targets are aspect-matched world-space surfaces resized lazily when cascadeW/H changes.
     }
 
     public void Dispose() {
@@ -464,10 +460,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 wrap: RenderTextureWrap.Clamp,
                 name: $"RimLightRcB_{f}");
 
-            // Extra top row (y == giH) welds exact integer vec4(originX, originZ, spanX, spanZ) into the
-            // VkImage itself (bit-exact in float16 up to +/-2048). Waylith's MaterialBinding mutates uniforms
-            // in-place on MainThread while GpuResource swaps on RenderThread across FramesInFlight = 2, so
-            // passing bounds via GlobalShaderState caused 1-frame lighting drift on WASD pan and zoom.
+            // Row y == giH embeds integer vec4(originX, originZ, spanX, spanZ) directly in the VkImage
+            // (exact in float16 up to +/-2048), avoiding 1-frame pan/zoom drift from MainThread uniform updates.
             _giTargets[f] = new RenderTexture(
                 giW,
                 giH + 1,
@@ -567,10 +561,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         }
     }
 
-    // Instanced additive emitter stamp pass (up to 256 dynamic emitters per frame) directly into _sceneTex.
-    // Uses a persistently mapped per-frame SSBO instead of Texture2D.Apply() (which recreates VkImage and stalls
-    // MainThread on TextureBatchGpuWait), preserves _sceneTex.a wall opacity via Zero/One alpha blend, and keeps
-    // projectiles unified in RC (soft doorway penumbras, indirect bounce, extensible to future dynamic lights).
+    // Additive instanced emitter stamp into _sceneTex via persistently mapped per-frame SSBO
+    // (avoids Texture2D.Apply() VkImage recreation stalls and keeps _sceneTex.a wall opacity intact).
     private sealed unsafe class RcStampPass(RimLightRadianceFeature owner) : IRenderPass {
         private static readonly int EmitterStride = Marshal.SizeOf<ProjectileLightGpu>();
         private static readonly int FrameBufferBytes = RimLightMapComponent.MaxDynamicLights * EmitterStride;
@@ -902,7 +894,6 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             EnsureInitialized(in ctx, jfaA.ColorFormat);
             BeginFrame(frame);
 
-            // Pass 0: seed 1/4-res JFA grid from _sceneTex -> jfaA
             var initPush = new JfaPush { JumpStep = 0f, IsFinalPass = 0f, FallbackSafeTexels = 0f };
             SetPushConstants(in initPush);
             SetInput(0, owner._sceneTex[frame]);
@@ -993,8 +984,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 return;
             }
 
-            // Capture the previously displayed GI into _giFadeSource via pointer swap (zero GPU copy)
-            // before overwriting _giTargets[frame]; preserves partial fade if a second door closes mid-fade.
+            // Pointer-swap the currently displayed GI into _giFadeSource (zero GPU copy) before overwriting.
             if (work.CaptureFadeSource && owner._giFadeSource != null) {
                 if ((uint)owner._lastDisplayFrame < (uint)owner._giDisplayTargets.Length) {
                     (owner._giFadeSource, owner._giDisplayTargets[owner._lastDisplayFrame]) =
@@ -1030,8 +1020,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         }
     }
 
-    // Lightweight GI-only fade pass run briefly (~0.24s) after a door closes inside the GI window.
-    // Blends downward from the frozen pre-close GI into the converged closed-door GI without re-running RC.
+    // Blends downward from frozen pre-close GI into converged closed-door GI without re-running RC.
     private sealed class RcFadePass(RimLightRadianceFeature owner)
         : PostEffectPass(
             "RimLightRcFade",
