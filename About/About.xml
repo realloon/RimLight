@@ -2,7 +2,7 @@
 <ModMetaData>
   <packageId>Vortex.RimLight</packageId>
   <name>RimLight</name>
-  <description>No description yet.</description>
+  <description>Tracing the ebb and flow of light and shadow across the Rim with dynamic global illumination.</description>
   <author>Vortex</author>
   <modVersion>0.1.0</modVersion>
   <supportedVersions>
