@@ -50,8 +50,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
     private struct ExtractPush {
         public float Threshold;
         public float SoftKnee;
-        public float BloomEnabled;
         public float UseEmissive;
+        public float Pad0;
         public float CamMinX;
         public float CamMaxZ;
         public float CamSizeX;
@@ -59,7 +59,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         public float MapWidth;
         public float MapHeight;
         public float PointIntensity;
-        public float Pad0;
+        public float Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -104,42 +104,16 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
     private RenderTexture[,] _downMips = new RenderTexture[0, 0];
     private RenderTexture[,] _upMips = new RenderTexture[0, 0];
-    private bool[] _bloomLayoutReady = [];
     private int _bloomBaseWidth;
     private int _bloomBaseHeight;
+    private bool _activeThisFrame;
     private bool _bloomExtractedThisFrame;
     private bool _depthSampleableThisFrame;
     private bool _disposed;
 
-    public bool IsActive {
-        get {
-            var s = RimLightMod.Settings;
-            if (_disposed || !s.Enabled || !_vanillaPostFx.IsActive) {
-                return false;
-            }
-
-            if (s.BloomEnabled || s.TonemapEnabled) {
-                return true;
-            }
-
-            if (!RimLightPipeline.TryGetActiveMap(out var map)) {
-                return false;
-            }
-
-            var comp = map.GetComponent<RimLightMapComponent>();
-            if (comp == null) {
-                return false;
-            }
-
-            return (s.LightingEnabled
-                    && s.PointLightsEnabled
-                    && s.PointLightIntensity > 0.001f
-                    && comp.HasWater
-                    && comp.GiWindowReady)
-                   || (s.RainWetnessEnabled && s.RainWetnessStrength > 0.001f && comp.GroundWetness > 0.001f)
-                   || (s.DayNightGradingEnabled && s.DayNightGradingStrength > 0.001f && IsDayNightGradingActive(map));
-        }
-    }
+    // Waylith FrameRenderer.CaptureFrame invokes CaptureFrame() before reading IsActive,
+    // so activation is evaluated once in CaptureFrame and cached here.
+    public bool IsActive => !_disposed && _activeThisFrame;
 
     public IReadOnlyList<IRenderPass> Passes => _passes;
 
@@ -156,11 +130,15 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
     }
 
     public object? CaptureFrame(in FrameTiming timing) {
-        if (!IsActive) {
+        var s = RimLightMod.Settings;
+        if (_disposed || !s.Enabled || !_vanillaPostFx.IsActive) {
+            _activeThisFrame = false;
             return null;
         }
 
-        var s = RimLightMod.Settings;
+        var bloomIntensity = s.BloomEnabled ? s.BloomIntensity : 0f;
+        var bloomActive = bloomIntensity > 0.001f;
+        var tonemapActive = s.TonemapEnabled;
         GpuTextureAllocation? emissiveGrid = null;
         GpuTextureAllocation? waterGrid = null;
         GpuTextureAllocation? worldGrid = null;
@@ -195,7 +173,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 mapHeight = map.Size.z;
 
                 var usePointLights = s.LightingEnabled && s.PointLightsEnabled;
-                if (s.BloomEnabled && usePointLights) {
+                if (bloomActive && usePointLights) {
                     emissiveGrid = comp.EmissiveGridTexture?.GpuResource;
                 }
 
@@ -234,14 +212,20 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             }
         }
 
+        if (!bloomActive && !tonemapActive && !waterSheenActive && !wetnessActive && gradeActive <= 0.5f) {
+            _activeThisFrame = false;
+            return null;
+        }
+
+        _activeThisFrame = true;
         return new FrameSnapshot(
-            BloomIntensity: s.BloomEnabled ? s.BloomIntensity : 0f,
+            BloomIntensity: bloomIntensity,
             BloomThreshold: s.BloomThreshold,
             BloomRadius: s.BloomRadius,
-            Exposure: s.TonemapEnabled ? s.Exposure : 1f,
-            TonemapEnabled: s.TonemapEnabled ? 1f : 0f,
-            Warmth: s.TonemapEnabled ? s.Warmth : 0f,
-            Vignette: s.TonemapEnabled ? s.Vignette : 0f,
+            Exposure: tonemapActive ? s.Exposure : 1f,
+            TonemapEnabled: tonemapActive ? 1f : 0f,
+            Warmth: tonemapActive ? s.Warmth : 0f,
+            Vignette: tonemapActive ? s.Vignette : 0f,
             VanillaSaturation: _vanillaComposite.Saturation,
             EmissiveGrid: emissiveGrid,
             WaterSheenActive: waterSheenActive,
@@ -285,10 +269,6 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             pass.Dispose();
         }
     }
-
-    private static bool IsDayNightGradingActive(Map map) =>
-        map.Biome?.disableSkyLighting != true
-        && (map.skyManager.CurSkyGlow < 0.34f || GenCelestial.CurCelestialSunGlow(map) < 0.94f);
 
     private static (float sr, float sg, float sb, float hr, float hg, float hb, float sat, float active)
         ComputeDayNightGrading(Map map, float strength) {
@@ -384,7 +364,6 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
         _bloomBaseHeight = baseH;
         _downMips = new RenderTexture[framesInFlight, MipCount];
         _upMips = new RenderTexture[framesInFlight, MipCount - 1];
-        _bloomLayoutReady = new bool[framesInFlight];
 
         for (var f = 0; f < framesInFlight; f++) {
             var w = baseW;
@@ -421,7 +400,6 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
         _downMips = new RenderTexture[0, 0];
         _upMips = new RenderTexture[0, 0];
-        _bloomLayoutReady = [];
         _bloomBaseWidth = 0;
         _bloomBaseHeight = 0;
         _bloomExtractedThisFrame = false;
@@ -481,14 +459,13 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 owner._depthSampleableThisFrame = true;
             }
 
-            owner.EnsureBloomTargets(in ctx);
-
-            var bloomEnabled = snapshot.BloomIntensity > 0.001f;
-            if (!bloomEnabled && owner._bloomLayoutReady[frame]) {
+            if (snapshot.BloomIntensity <= 0.001f) {
                 return;
             }
 
-            var useEmissive = bloomEnabled && snapshot.EmissiveGrid != null && snapshot.CamHalfHeight > 0.01f;
+            owner.EnsureBloomTargets(in ctx);
+
+            var useEmissive = snapshot.EmissiveGrid != null && snapshot.CamHalfHeight > 0.01f;
             var aspect = (float)ctx.Extent.Width / Math.Max(1, ctx.Extent.Height);
             var halfW = snapshot.CamHalfHeight * aspect;
 
@@ -498,7 +475,6 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             var push = new ExtractPush {
                 Threshold = snapshot.BloomThreshold,
                 SoftKnee = Math.Min(snapshot.BloomThreshold * 0.5f, 0.25f),
-                BloomEnabled = bloomEnabled ? 1f : 0f,
                 UseEmissive = useEmissive ? 1f : 0f,
                 CamMinX = snapshot.CamCenterX - halfW,
                 CamMaxZ = snapshot.CamCenterZ + snapshot.CamHalfHeight,
@@ -510,15 +486,9 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             };
             SetPushConstants(in push);
 
-            // When Bloom is off on the initial frame, clear _upMips[frame, 0] directly so CompositeGradePass reads valid black.
-            Output = bloomEnabled ? owner._downMips[frame, 0] : owner._upMips[frame, 0];
+            Output = owner._downMips[frame, 0];
             base.Record(in ctx, featurePayload);
-
-            if (!bloomEnabled) {
-                owner._bloomLayoutReady[frame] = true;
-            }
-
-            owner._bloomExtractedThisFrame = bloomEnabled;
+            owner._bloomExtractedThisFrame = true;
         }
     }
 
@@ -577,8 +547,6 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
                 SetInput(1, owner._downMips[frame, m]);
                 RecordPass(ctx.CommandBuffer, frame, owner._upMips[frame, m]);
             }
-
-            owner._bloomLayoutReady[frame] = true;
         }
     }
 
@@ -600,11 +568,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
             var frame = ctx.SubmissionFrameIndex;
             var scene = owner.GetSceneColor(frame);
-            if (scene == null || !owner._bloomLayoutReady[frame]) {
+            if (scene == null) {
                 return;
             }
 
             var sampler = owner._vanillaComposite.Sampler;
+            var bloomActive = owner._bloomExtractedThisFrame && snapshot.BloomIntensity > 0.001f;
             var canSampleSurface = owner._depthSampleableThisFrame && snapshot.CamHalfHeight > 0.01f;
             var giGpu = snapshot.GiTexture?.GpuResource;
             var waterOutputGpu = snapshot.WaterOutputTexture?.GpuResource;
@@ -621,7 +590,12 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             var halfW = snapshot.CamHalfHeight * aspect;
 
             SetInput(0, scene.Color, sampler);
-            SetInput(1, owner._upMips[frame, 0]);
+            if (bloomActive) {
+                SetInput(1, owner._upMips[frame, 0]);
+            } else {
+                SetInput(1, scene.Color, sampler);
+            }
+
             SetInput(2, needsDepth ? scene.DepthSampleView : scene.Color.ImageView, sampler);
             SetInput(3, waterSheen && waterOutputGpu != null ? waterOutputGpu : scene.Color, sampler);
             SetInput(4, needsDepth && snapshot.WaterGrid != null ? snapshot.WaterGrid : scene.Color, sampler);
@@ -629,7 +603,7 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
             SetInput(6, wetnessActive && snapshot.WorldGrid != null ? snapshot.WorldGrid : scene.Color, sampler);
 
             var push = new CompositePush {
-                BloomIntensity = snapshot.BloomIntensity,
+                BloomIntensity = bloomActive ? snapshot.BloomIntensity : 0f,
                 Exposure = snapshot.Exposure,
                 TonemapEnabled = snapshot.TonemapEnabled,
                 Vignette = snapshot.Vignette,

@@ -27,6 +27,8 @@ layout(set = 2, binding = 3) uniform sampler2D _RimLightGI;
 // Previous world grid snapshot swapped in on exterior door close for smooth sky-spill fade-out (skipped when fadeT >= 1.0)
 layout(set = 2, binding = 4) uniform sampler2D _RimLightPrevWorldGrid;
 
+#include "RimLightCommon.glsl"
+
 vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
         return vec4(1.0, 0.0, 1.0, 0.0);
@@ -34,8 +36,7 @@ vec4 fetchCell(ivec2 cell, ivec2 mapSize) {
     return texelFetch(_RimLightWorldGrid, cell, 0);
 }
 
-vec4 fetchSkyCell(ivec2 cell, ivec2 mapSize) {
-    vec4 d = fetchCell(cell, mapSize);
+vec4 applySkyDoorFade(vec4 d, ivec2 cell, ivec2 mapSize) {
     float fadeT = u._RimLightEnv.z;
     if (fadeT < 0.999 && cell.x >= 0 && cell.y >= 0 && cell.x < mapSize.x && cell.y < mapSize.y) {
         vec4 prev = texelFetch(_RimLightPrevWorldGrid, cell, 0);
@@ -48,6 +49,10 @@ vec4 fetchSkyCell(ivec2 cell, ivec2 mapSize) {
     return d;
 }
 
+vec4 fetchSkyCell(ivec2 cell, ivec2 mapSize) {
+    return applySkyDoorFade(fetchCell(cell, mapSize), cell, mapSize);
+}
+
 float fetchCasterSafeDist(ivec2 cell, ivec2 mapSize) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
         return 63.75;
@@ -56,9 +61,15 @@ float fetchCasterSafeDist(ivec2 cell, ivec2 mapSize) {
 }
 
 // Returns x = wall-aware interpolated sky visibility, yz = wall-aware gradient pointing toward open sky
-vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
-    ivec2 selfCell = ivec2(floor(worldXZ));
-    vec4 selfData = fetchSkyCell(selfCell, mapSize);
+vec3 sampleSkyField(
+    vec2 worldXZ,
+    ivec2 selfCell,
+    vec4 selfCellRaw,
+    ivec2 mapSize,
+    inout bvec4 openCardinals,
+    inout bool hasOpenCardinals
+) {
+    vec4 selfData = applySkyDoorFade(selfCellRaw, selfCell, mapSize);
 
     // Interpolate sky across closed doors from exterior to interior (mirrors sampleRadianceGI).
     if (selfData.g > 0.5 && selfData.g < 0.85) {
@@ -72,6 +83,8 @@ vec3 sampleSkyField(vec2 worldXZ, ivec2 mapSize) {
         bool openN = dN.g < 0.5;
         bool openW = dW.g < 0.5;
         bool openE = dE.g < 0.5;
+        openCardinals = bvec4(openS, openN, openW, openE);
+        hasOpenCardinals = true;
 
         float skyS = openS ? dS.b : 0.0;
         float skyN = openN ? dN.b : 0.0;
@@ -252,8 +265,15 @@ float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 c
     return sum / float(sampleCount);
 }
 
-vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
-    vec3 skyField = sampleSkyField(worldXZ, mapSize);
+vec3 computeSkyLighting(
+    vec2 worldXZ,
+    ivec2 selfCell,
+    vec4 selfData,
+    ivec2 mapSize,
+    inout bvec4 openCardinals,
+    inout bool hasOpenCardinals
+) {
+    vec3 skyField = sampleSkyField(worldXZ, selfCell, selfData, mapSize, openCardinals, hasOpenCardinals);
     float skyVis = skyField.x;
 
     float curSkyGlow = clamp(u._RimLightEnv.y, 0.0, 1.0);
@@ -268,7 +288,6 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     float indoorLevel = min((155.0 / 255.0) * u._RimLightEnv.x, skyLum);
     vec3 indoorBase = vec3(0.94, 0.97, 1.04) * indoorLevel;
     float spill = clamp((skyVis - 0.08) / 0.92, 0.0, 1.0);
-    vec4 selfData = fetchCell(ivec2(floor(worldXZ)), mapSize);
 
     if (u._RimLightSun.z < 0.5 || u._RimLightSun.w <= 0.001) {
         return mix(indoorBase, skyColor, selfData.g > 0.5 ? skyVis : spill);
@@ -323,18 +342,14 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     return mix(indoorBase, entranceLight, spill);
 }
 
-vec3 sampleAirGI(vec2 pos, vec2 giOrigin, vec2 invSpan, int giH) {
-    vec2 uv = (pos - giOrigin) * invSpan;
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-        return vec3(0.0);
-    }
-    // Clamp inside [0..giH-1] so bilinear never taps metadata row y = giH; rgb / a isolates air probes from walls.
-    float v = clamp(uv.y * float(giH), 0.5, float(giH) - 0.5) / float(giH + 1);
-    vec4 gi = textureLod(_RimLightGI, vec2(uv.x, v), 0.0);
-    return gi.a > 0.001 ? gi.rgb / gi.a : vec3(0.0);
-}
-
-vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
+vec3 sampleRadianceGI(
+    vec2 worldXZ,
+    ivec2 cell,
+    vec4 selfData,
+    ivec2 mapSize,
+    bvec4 openCardinals,
+    bool hasOpenCardinals
+) {
     if (u._RimLightPoint.y <= 0.001) {
         return vec3(0.0);
     }
@@ -355,31 +370,25 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
     vec2 invSpan = 1.0 / meta.zw;
     const float margin = 0.02;
 
-    ivec2 cell = ivec2(floor(worldXZ));
-    float blockG = fetchCell(cell, mapSize).g;
+    float blockG = selfData.g;
     bool isWall = blockG > 0.5;
     bool isClosedDoor = isWall && blockG < 0.85;
     vec3 gi = vec3(0.0);
 
     if (!isWall) {
-        gi = sampleAirGI(worldXZ, giOrigin, invSpan, giH);
+        gi = sampleAirGiWorld(_RimLightGI, worldXZ, giOrigin, invSpan, giH);
     } else if (isClosedDoor) {
         // Double smoothstep compensates for linear-to-sRGB lift across closed doors.
         vec2 uLocal = fract(worldXZ);
-        ivec2 cS = cell + ivec2(0, -1);
-        ivec2 cN = cell + ivec2(0, 1);
-        ivec2 cW = cell + ivec2(-1, 0);
-        ivec2 cE = cell + ivec2(1, 0);
+        bool openS = hasOpenCardinals ? openCardinals.x : fetchCell(cell + ivec2(0, -1), mapSize).g < 0.5;
+        bool openN = hasOpenCardinals ? openCardinals.y : fetchCell(cell + ivec2(0,  1), mapSize).g < 0.5;
+        bool openW = hasOpenCardinals ? openCardinals.z : fetchCell(cell + ivec2(-1, 0), mapSize).g < 0.5;
+        bool openE = hasOpenCardinals ? openCardinals.w : fetchCell(cell + ivec2( 1, 0), mapSize).g < 0.5;
 
-        bool openS = fetchCell(cS, mapSize).g < 0.5;
-        bool openN = fetchCell(cN, mapSize).g < 0.5;
-        bool openW = fetchCell(cW, mapSize).g < 0.5;
-        bool openE = fetchCell(cE, mapSize).g < 0.5;
-
-        vec3 giS = openS ? sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) : vec3(0.0);
-        vec3 giN = openN ? sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) : vec3(0.0);
-        vec3 giW = openW ? sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
-        vec3 giE = openE ? sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giS = openS ? sampleAirGiWorld(_RimLightGI, vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giN = openN ? sampleAirGiWorld(_RimLightGI, vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giW = openW ? sampleAirGiWorld(_RimLightGI, vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
+        vec3 giE = openE ? sampleAirGiWorld(_RimLightGI, vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) : vec3(0.0);
 
         if (openN || openS) {
             float s = smoothstep(0.0, 1.0, uLocal.y);
@@ -402,30 +411,25 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
         float wW = smoothstep(0.55, 0.0, uLocal.x);
         float wE = smoothstep(0.45, 1.0, uLocal.x);
 
-        ivec2 cS = cell + ivec2(0, -1);
-        ivec2 cN = cell + ivec2(0, 1);
-        ivec2 cW = cell + ivec2(-1, 0);
-        ivec2 cE = cell + ivec2(1, 0);
-
-        bool openS = fetchCell(cS, mapSize).g < 0.5;
-        bool openN = fetchCell(cN, mapSize).g < 0.5;
-        bool openW = fetchCell(cW, mapSize).g < 0.5;
-        bool openE = fetchCell(cE, mapSize).g < 0.5;
+        bool openS = fetchCell(cell + ivec2(0, -1), mapSize).g < 0.5;
+        bool openN = fetchCell(cell + ivec2(0,  1), mapSize).g < 0.5;
+        bool openW = fetchCell(cell + ivec2(-1, 0), mapSize).g < 0.5;
+        bool openE = fetchCell(cell + ivec2( 1, 0), mapSize).g < 0.5;
 
         if (wS > 0.001 && openS) {
-            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) * wS;
+            sum += sampleAirGiWorld(_RimLightGI, vec2(worldXZ.x, float(cell.y) - margin), giOrigin, invSpan, giH) * wS;
             wSum += wS;
         }
         if (wN > 0.001 && openN) {
-            sum += sampleAirGI(vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) * wN;
+            sum += sampleAirGiWorld(_RimLightGI, vec2(worldXZ.x, float(cell.y + 1) + margin), giOrigin, invSpan, giH) * wN;
             wSum += wN;
         }
         if (wW > 0.001 && openW) {
-            sum += sampleAirGI(vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) * wW;
+            sum += sampleAirGiWorld(_RimLightGI, vec2(float(cell.x) - margin, worldXZ.y), giOrigin, invSpan, giH) * wW;
             wSum += wW;
         }
         if (wE > 0.001 && openE) {
-            sum += sampleAirGI(vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) * wE;
+            sum += sampleAirGiWorld(_RimLightGI, vec2(float(cell.x + 1) + margin, worldXZ.y), giOrigin, invSpan, giH) * wE;
             wSum += wE;
         }
 
@@ -441,7 +445,7 @@ vec3 sampleRadianceGI(vec2 worldXZ, ivec2 mapSize) {
                 dx > 0 ? float(cell.x + 1) + margin : float(cell.x) - margin,
                 dy > 0 ? float(cell.y + 1) + margin : float(cell.y) - margin
             );
-            sum += sampleAirGI(cornerPos, giOrigin, invSpan, giH) * wDiag;
+            sum += sampleAirGiWorld(_RimLightGI, cornerPos, giOrigin, invSpan, giH) * wDiag;
             wSum += wDiag;
         }
 
@@ -471,15 +475,21 @@ void main() {
     }
 
     ivec2 mapSize = textureSize(_RimLightWorldGrid, 0);
+    ivec2 selfCell = ivec2(floor(vWorldPos.xz));
+    vec4 selfData = fetchCell(selfCell, mapSize);
+    bvec4 openCardinals = bvec4(false);
+    bool hasOpenCardinals = false;
     vec3 totalLinear = vec3(0.0);
 
     if (u._RimLightLighting.y > 0.5) {
-        vec3 skySrgb = max(computeSkyLighting(vWorldPos.xz, mapSize), vec3(0.0));
+        vec3 skySrgb = max(
+            computeSkyLighting(vWorldPos.xz, selfCell, selfData, mapSize, openCardinals, hasOpenCardinals),
+            vec3(0.0));
         totalLinear += pow(skySrgb, vec3(2.2));
     }
 
     if (u._RimLightPoint.x > 0.5 && u._RimLightPoint.w > 0.5) {
-        totalLinear += sampleRadianceGI(vWorldPos.xz, mapSize);
+        totalLinear += sampleRadianceGI(vWorldPos.xz, selfCell, selfData, mapSize, openCardinals, hasOpenCardinals);
     }
 
     // LightOverlay blend is 2 * dst * src.

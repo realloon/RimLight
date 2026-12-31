@@ -23,6 +23,12 @@ internal struct ProjectileLightGpu {
 }
 
 public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposable {
+    private enum GridDirtyState {
+        Clean,
+        Bounded,
+        Unbounded
+    }
+
     private const float MaxSafeDist = 63.75f;
     private const float DistQuantScale = 4f;
     private const float CellMargin = 1.42f;
@@ -59,14 +65,14 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private Texture2D? _emissiveTexture;
     private Texture2D? _waterTexture;
     private bool _waterGridDirty = true;
+    private bool _distGridDirty = true;
     private float _groundWetness;
     private bool _wetnessInitialized;
     private int _snowRefreshTicks;
     private float _lastTotalSnow;
     private float _skyFadeProgress = 1f;
     private bool _skyFadeStartedThisFrame;
-    private bool _fullGridDirty;
-    private bool _hasFullDirtyBounds;
+    private GridDirtyState _gridDirtyState;
     private int _fullDirtyMinX;
     private int _fullDirtyMinZ;
     private int _fullDirtyMaxX;
@@ -75,19 +81,19 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private bool _eventsSubscribed;
 
     private bool[] _skyOpen = [];
-    private bool[] _wallSkyLit = [];
     private bool[] _blockLight = [];
     private float[] _skyLightRaw = [];
-    private float[] _skyLight = [];
     private float[] _skyLightScratch = [];
     private float[] _casterDist = [];
     private Color32[] _pixels = [];
     private Color32[] _distPixels = [];
     private float[] _emissiveAccum = [];
     private Color32[] _emissivePixels = [];
-    private uint[] _uploadedEmissive = [];
+    private int[] _emissiveStamp = [];
+    private int _emissiveFrameStamp;
+    private List<int> _prevLitCells = [];
+    private List<int> _curLitCells = [];
     private byte[] _waterDepthRaw = [];
-    private byte[] _wetSurfaceRaw = [];
     private Color32[] _waterPixels = [];
     private readonly ProjectileLightGpu[] _dynamicLights = new ProjectileLightGpu[MaxDynamicLights];
     private readonly float[] _dynamicLightDistSq = new float[MaxDynamicLights];
@@ -171,10 +177,16 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             : 0f;
     }
 
-    internal void MarkWorldGridDirty() {
-        _fullGridDirty = true;
-        _hasFullDirtyBounds = false;
+    internal void MarkWorldGridDirty() => _gridDirtyState = GridDirtyState.Unbounded;
+
+    internal static float AdvanceDoorFade(float progress) {
+        var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
+        var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
+        return MathF.Min(1f, progress + dt * rate / DoorFadeDurationSec);
     }
+
+    internal static float SmoothDoorFade(float progress) =>
+        progress >= 1f ? 1f : progress * progress * (3f - 2f * progress);
 
     // Always-passable doors (e.g. Odyssey VacBarrier) keep Open == false while FreePassage == true.
     private static bool IsOpenDoor(Building? edifice) =>
@@ -203,11 +215,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     public void RebuildWorldGrid() {
         var initialBuild = _gridTexture == null;
         var affectsGi = initialBuild
-                        || !_hasFullDirtyBounds
+                        || _gridDirtyState == GridDirtyState.Unbounded
                         || IntersectsGiWindow(_fullDirtyMinX, _fullDirtyMinZ, _fullDirtyMaxX, _fullDirtyMaxZ);
 
-        _fullGridDirty = false;
-        _hasFullDirtyBounds = false;
+        _gridDirtyState = GridDirtyState.Clean;
         _dirtyDoorCells.Clear();
 
         var width = map.Size.x;
@@ -222,11 +233,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         for (var i = 0; i < cellCount; i++) {
             var roof = roofGrid.RoofAt(i);
             var edifice = edifices[i];
+            var skyOpen = roof == null;
+            ClassifyCellOptics(edifice, roof, out var blockLight, out var g, out var a);
 
-            _skyOpen[i] = roof == null;
-            _blockLight[i] = !IsOpenDoor(edifice) && edifice?.def.blockLight == true;
-            _wallSkyLit[i] = false;
-            _skyLightRaw[i] = roof == null ? 1f : 0f;
+            _skyOpen[i] = skyOpen;
+            _blockLight[i] = blockLight;
+            _skyLightRaw[i] = skyOpen ? 1f : 0f;
+            _pixels[i] = new Color32((byte)(skyOpen ? 255 : 0), g, 0, a);
         }
 
         // Light exterior wall/rock tops touching unroofed sky.
@@ -259,26 +272,21 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                     }
                 }
 
-                _wallSkyLit[idx] = touchesOpenSky;
+                if (touchesOpenSky) {
+                    var p = _pixels[idx];
+                    _pixels[idx] = new Color32(255, p.g, p.b, p.a);
+                }
             }
         }
 
         PropagateSkyLightRegion(0, 0, width - 1, height - 1, width, height, fullMap: true);
-        SmoothSkyLightRegion(0, 0, width - 1, height - 1, width, height, updatePixels: false);
-
-        for (var i = 0; i < cellCount; i++) {
-            ClassifyCellOptics(edifices[i], roofGrid.RoofAt(i), out _, out var g, out var a);
-
-            var r = (byte)(_skyOpen[i] || _wallSkyLit[i] ? 255 : 0);
-            var b = (byte)Math.Clamp((int)MathF.Round(_skyLight[i] * 255f), 0, 255);
-            _pixels[i] = new Color32(r, g, b, a);
-        }
+        SmoothSkyLightRegion(0, 0, width - 1, height - 1, width, height);
 
         _skyFadeProgress = 1f;
         _skyFadeStartedThisFrame = false;
         _gridTexture!.SetPixels32(_pixels);
         _gridTexture.Apply(updateMipmaps: false);
-        RebuildDistGrid(width, height, cellCount);
+        _distGridDirty = true;
 
         if (affectsGi) {
             WorldGridVersion++;
@@ -289,7 +297,6 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private void ApplyDirtyDoors() {
         var width = map.Size.x;
         var height = map.Size.z;
-        var cellCount = width * height;
         var roofGrid = map.roofGrid;
         var edifices = map.edificeGrid.InnerArray;
 
@@ -385,7 +392,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             var sMinZ = Math.Max(0, pMinZ - 1);
             var sMaxX = Math.Min(width - 1, pMaxX + 1);
             var sMaxZ = Math.Min(height - 1, pMaxZ + 1);
-            SmoothSkyLightRegion(sMinX, sMinZ, sMaxX, sMaxZ, width, height, updatePixels: true);
+            SmoothSkyLightRegion(sMinX, sMinZ, sMaxX, sMaxZ, width, height);
         }
 
         // Swap double-buffer on exterior door close so LightOverlay can fade pre-close sky spill with zero extra Apply().
@@ -399,7 +406,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _gridTexture.Apply(updateMipmaps: false);
 
         if (needsDistRebuild) {
-            RebuildDistGrid(width, height, cellCount);
+            _distGridDirty = true;
         }
 
         if (anyInGiWindow) {
@@ -502,7 +509,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
     }
 
-    private void SmoothSkyLightRegion(int x0, int z0, int x1, int z1, int width, int height, bool updatePixels) {
+    private void SmoothSkyLightRegion(int x0, int z0, int x1, int z1, int width, int height) {
         for (var z = z0; z <= z1; z++) {
             var row = z * width;
             for (var x = x0; x <= x1; x++) {
@@ -565,17 +572,15 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                         : _skyLightRaw[idx];
                 }
 
-                _skyLight[idx] = smoothed;
-                if (updatePixels) {
-                    var old = _pixels[idx];
-                    var b = (byte)Math.Clamp((int)MathF.Round(smoothed * 255f), 0, 255);
-                    _pixels[idx] = new Color32(old.r, old.g, b, old.a);
-                }
+                var old = _pixels[idx];
+                var b = (byte)Math.Clamp((int)MathF.Round(smoothed * 255f), 0, 255);
+                _pixels[idx] = new Color32(old.r, old.g, b, old.a);
             }
         }
     }
 
     private void RebuildDistGrid(int width, int height, int cellCount) {
+        _distGridDirty = false;
         const float initDist = MaxSafeDist + CellMargin;
         for (var i = 0; i < cellCount; i++) {
             _casterDist[i] = _pixels[i].a > 0 ? 0f : initDist;
@@ -603,13 +608,14 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                           && _groundWetness > 0.001f;
         var needWorldGrid = takeover || needWetness;
         var needWaterGrid = useRc || needWetness;
+        var needDistGrid = takeover && s.SkyLightEnabled && s.SunShadowsEnabled && map.Biome?.disableShadows != true;
 
         if (useRc) {
             UpdateRadianceWindow();
         }
 
         if (needWorldGrid) {
-            if (_fullGridDirty || _gridTexture == null) {
+            if (_gridDirtyState != GridDirtyState.Clean || _gridTexture == null) {
                 RebuildWorldGrid();
             } else if (_dirtyDoorCells.Count > 0) {
                 ApplyDirtyDoors();
@@ -618,6 +624,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             // Avoid unbounded list growth while lighting/wetness are disabled; rebuild once when re-enabled.
             MarkWorldGridDirty();
             _dirtyDoorCells.Clear();
+        }
+
+        if (needDistGrid && _distGridDirty && _gridTexture != null) {
+            RebuildDistGrid(map.Size.x, map.Size.z, map.Size.x * map.Size.z);
         }
 
         if (needWaterGrid && (_waterGridDirty || _waterTexture == null)) {
@@ -633,9 +643,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             if (_skyFadeStartedThisFrame) {
                 _skyFadeStartedThisFrame = false;
             } else if (_skyFadeProgress < 1f && !Find.TickManager.Paused) {
-                var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
-                var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
-                _skyFadeProgress = MathF.Min(1f, _skyFadeProgress + dt * rate / DoorFadeDurationSec);
+                _skyFadeProgress = AdvanceDoorFade(_skyFadeProgress);
             }
 
             var prevGridToBind = _skyFadeProgress < 1f && _prevGridTexture?.GpuResource != null
@@ -646,7 +654,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 _boundPrevGridTexture = prevGridToBind;
             }
 
-            if (_distTexture != null && _boundDistTexture != _distTexture) {
+            if (needDistGrid && _distTexture != null && _boundDistTexture != _distTexture) {
                 GlobalShaderState.SetTexture(DistGridPropId, _distTexture);
                 _boundDistTexture = _distTexture;
             }
@@ -668,9 +676,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             DynamicLightCount = 0;
         }
 
-        var skyFadeT = _skyFadeProgress >= 1f
-            ? 1f
-            : _skyFadeProgress * _skyFadeProgress * (3f - 2f * _skyFadeProgress);
+        var skyFadeT = SmoothDoorFade(_skyFadeProgress);
 
         GlobalShaderState.SetVector(LightingPropId,
             new Vector4(takeover ? 1f : 0f, s.SkyLightEnabled ? 1f : 0f, s.SkyLightIntensity, s.NightDarkness));
@@ -755,7 +761,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             var terrain = terrainGrid.TerrainAt(i);
             if (fogGrid.IsFogged(i) || terrain == null) {
                 _waterDepthRaw[i] = 0;
-                _wetSurfaceRaw[i] = 0;
+                _waterPixels[i] = new Color32(0, 0, 0, 255);
                 continue;
             }
 
@@ -767,60 +773,61 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                         ? (byte)184
                         : (byte)112;
                 _waterDepthRaw[i] = depth;
-                _wetSurfaceRaw[i] = 0;
                 hasWater = true;
             } else {
                 _waterDepthRaw[i] = 0;
                 // Deep snow stays dry/matte; constructed floors darken slightly less than porous soil
-                _wetSurfaceRaw[i] = snowGrid.GetDepth(map.cellIndices.IndexToCell(i)) > 0.25f
+                var wetSurface = snowGrid.GetDepth(map.cellIndices.IndexToCell(i)) > 0.25f
                     ? (byte)0
                     : terrain.natural
                         ? (byte)175
                         : (byte)255;
+                _waterPixels[i] = new Color32(0, 0, wetSurface, 255);
             }
         }
 
         HasWater = hasWater;
 
-        for (var z = 0; z < height; z++) {
-            var row = z * width;
-            for (var x = 0; x < width; x++) {
-                var idx = row + x;
-                var depth = _waterDepthRaw[idx];
-                if (depth == 0) {
-                    _waterPixels[idx] = new Color32(0, 0, _wetSurfaceRaw[idx], 255);
-                    continue;
-                }
-
-                var sum = 4;
-                var wTotal = 4;
-                for (var dz = -1; dz <= 1; dz++) {
-                    var nz = z + dz;
-                    if ((uint)nz >= (uint)height) {
+        if (hasWater) {
+            for (var z = 0; z < height; z++) {
+                var row = z * width;
+                for (var x = 0; x < width; x++) {
+                    var idx = row + x;
+                    var depth = _waterDepthRaw[idx];
+                    if (depth == 0) {
                         continue;
                     }
 
-                    var nRow = nz * width;
-                    for (var dx = -1; dx <= 1; dx++) {
-                        if (dx == 0 && dz == 0) {
+                    var sum = 4;
+                    var wTotal = 4;
+                    for (var dz = -1; dz <= 1; dz++) {
+                        var nz = z + dz;
+                        if ((uint)nz >= (uint)height) {
                             continue;
                         }
 
-                        var nx = x + dx;
-                        if ((uint)nx >= (uint)width) {
-                            continue;
-                        }
+                        var nRow = nz * width;
+                        for (var dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dz == 0) {
+                                continue;
+                            }
 
-                        var weight = dx == 0 || dz == 0 ? 2 : 1;
-                        wTotal += weight;
-                        if (_waterDepthRaw[nRow + nx] > 0) {
-                            sum += weight;
+                            var nx = x + dx;
+                            if ((uint)nx >= (uint)width) {
+                                continue;
+                            }
+
+                            var weight = dx == 0 || dz == 0 ? 2 : 1;
+                            wTotal += weight;
+                            if (_waterDepthRaw[nRow + nx] > 0) {
+                                sum += weight;
+                            }
                         }
                     }
-                }
 
-                var smoothMask = (byte)Math.Clamp(sum * 255 / wTotal, 0, 255);
-                _waterPixels[idx] = new Color32(depth, smoothMask, 0, 255);
+                    var smoothMask = (byte)Math.Clamp(sum * 255 / wTotal, 0, 255);
+                    _waterPixels[idx] = new Color32(depth, smoothMask, 0, 255);
+                }
             }
         }
 
@@ -835,7 +842,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     }
 
     private void OnDoorStateChanged(Building_Door door) {
-        if (_fullGridDirty || _gridTexture == null) {
+        if (_gridDirtyState != GridDirtyState.Clean || _gridTexture == null) {
             return;
         }
 
@@ -847,13 +854,16 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private void OnRoofChanged(IntVec3 cell) => MarkFullGridDirty(CellRect.SingleCell(cell));
 
     private void MarkFullGridDirty(CellRect rect) {
-        _fullGridDirty = true;
-        if (!_hasFullDirtyBounds) {
+        if (_gridDirtyState == GridDirtyState.Unbounded) {
+            return;
+        }
+
+        if (_gridDirtyState == GridDirtyState.Clean) {
+            _gridDirtyState = GridDirtyState.Bounded;
             _fullDirtyMinX = rect.minX;
             _fullDirtyMinZ = rect.minZ;
             _fullDirtyMaxX = rect.maxX;
             _fullDirtyMaxZ = rect.maxZ;
-            _hasFullDirtyBounds = true;
             return;
         }
 
@@ -1000,13 +1010,16 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             return;
         }
 
-        if (_hasStaticLights) {
-            Array.Clear(_emissiveAccum);
+        if (++_emissiveFrameStamp == 0) {
+            Array.Clear(_emissiveStamp);
+            _emissiveFrameStamp = 1;
         }
+
+        var stamp = _emissiveFrameStamp;
+        _curLitCells.Clear();
 
         var cellIndices = map.cellIndices;
         var fogGrid = map.fogGrid;
-        var activeStaticLights = 0;
         if (hasRawLights) {
             for (var i = 0; i < lights.Length; i++) {
                 var light = lights[i];
@@ -1019,68 +1032,91 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                     continue;
                 }
 
+                if (_emissiveStamp[cellIdx] != stamp) {
+                    _emissiveStamp[cellIdx] = stamp;
+                    _curLitCells.Add(cellIdx);
+                }
+
                 var radiusPower = MathF.Pow(MathF.Max(light.glowRadius * radiusScale, 0.5f) / 10f, 1.35f);
                 var o = cellIdx * 3;
                 _emissiveAccum[o] += light.glowColor.r / 255f * radiusPower;
                 _emissiveAccum[o + 1] += light.glowColor.g / 255f * radiusPower;
                 _emissiveAccum[o + 2] += light.glowColor.b / 255f * radiusPower;
-                activeStaticLights++;
             }
         }
 
-        if (activeStaticLights == 0 && _emissiveUploaded && !_hasStaticLights) {
-            return;
-        }
+        var anyChanged = !_emissiveUploaded;
+        var changedInGiWindow = !_emissiveUploaded || !_giWindowInit;
+        var giMinX = (int)MathF.Floor(GiOriginX - 1f);
+        var giMinZ = (int)MathF.Floor(GiOriginZ - 1f);
+        var giMaxX = (int)MathF.Ceiling(GiOriginX + GiSpanX + 1f);
+        var giMaxZ = (int)MathF.Ceiling(GiOriginZ + GiSpanZ + 1f);
 
-        _hasStaticLights = activeStaticLights > 0;
-        Array.Clear(_emissivePixels);
-
-        const float invMaxHdr = 1f / MaxEmissiveHdr;
-        for (var i = 0; i < cellCount; i++) {
-            var o = i * 3;
-            var r = _emissiveAccum[o];
-            var g = _emissiveAccum[o + 1];
-            var b = _emissiveAccum[o + 2];
-            if (r <= 0.0001f && g <= 0.0001f && b <= 0.0001f) {
+        for (var i = 0; i < _prevLitCells.Count; i++) {
+            var idx = _prevLitCells[i];
+            if (_emissiveStamp[idx] == stamp) {
                 continue;
             }
 
-            _emissivePixels[i] = new Color32(
-                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(r * invMaxHdr, 1f)) * 255f), 0, 255),
-                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(g * invMaxHdr, 1f)) * 255f), 0, 255),
-                (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(b * invMaxHdr, 1f)) * 255f), 0, 255),
-                255);
-        }
+            if (_emissivePixels[idx].a == 0) {
+                continue;
+            }
 
-        var srcWords = MemoryMarshal.Cast<Color32, uint>(_emissivePixels.AsSpan());
-        var dstWords = _uploadedEmissive.AsSpan();
-        var anyChanged = !_emissiveUploaded;
-        var changedInGiWindow = !_emissiveUploaded || !_giWindowInit;
-
-        if (!anyChanged) {
-            var giMinX = (int)MathF.Floor(GiOriginX - 1f);
-            var giMinZ = (int)MathF.Floor(GiOriginZ - 1f);
-            var giMaxX = (int)MathF.Ceiling(GiOriginX + GiSpanX + 1f);
-            var giMaxZ = (int)MathF.Ceiling(GiOriginZ + GiSpanZ + 1f);
-
-            for (var i = 0; i < cellCount; i++) {
-                if (srcWords[i] == dstWords[i]) {
-                    continue;
-                }
-
-                anyChanged = true;
-                if (!changedInGiWindow) {
-                    var z = i / width;
-                    var x = i - z * width;
-                    if (x >= giMinX && x <= giMaxX && z >= giMinZ && z <= giMaxZ) {
-                        changedInGiWindow = true;
-                    }
+            _emissivePixels[idx] = default;
+            anyChanged = true;
+            if (!changedInGiWindow) {
+                var z = idx / width;
+                var x = idx - z * width;
+                if (x >= giMinX && x <= giMaxX && z >= giMinZ && z <= giMaxZ) {
+                    changedInGiWindow = true;
                 }
             }
         }
 
+        const float invMaxHdr = 1f / MaxEmissiveHdr;
+        var activeLitCells = 0;
+        for (var i = 0; i < _curLitCells.Count; i++) {
+            var idx = _curLitCells[i];
+            var o = idx * 3;
+            var r = _emissiveAccum[o];
+            var g = _emissiveAccum[o + 1];
+            var b = _emissiveAccum[o + 2];
+            _emissiveAccum[o] = 0f;
+            _emissiveAccum[o + 1] = 0f;
+            _emissiveAccum[o + 2] = 0f;
+
+            Color32 next;
+            if (r <= 0.0001f && g <= 0.0001f && b <= 0.0001f) {
+                next = default;
+            } else {
+                activeLitCells++;
+                next = new Color32(
+                    (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(r * invMaxHdr, 1f)) * 255f), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(g * invMaxHdr, 1f)) * 255f), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Min(b * invMaxHdr, 1f)) * 255f), 0, 255),
+                    255);
+            }
+
+            var prev = _emissivePixels[idx];
+            if (prev.r == next.r && prev.g == next.g && prev.b == next.b && prev.a == next.a) {
+                continue;
+            }
+
+            _emissivePixels[idx] = next;
+            anyChanged = true;
+            if (!changedInGiWindow) {
+                var z = idx / width;
+                var x = idx - z * width;
+                if (x >= giMinX && x <= giMaxX && z >= giMinZ && z <= giMaxZ) {
+                    changedInGiWindow = true;
+                }
+            }
+        }
+
+        (_prevLitCells, _curLitCells) = (_curLitCells, _prevLitCells);
+        _hasStaticLights = activeLitCells > 0;
+
         if (anyChanged) {
-            srcWords.CopyTo(dstWords);
             _emissiveUploaded = true;
             _emissiveTexture.SetPixels32(_emissivePixels);
             _emissiveTexture.Apply(updateMipmaps: false);
@@ -1318,21 +1354,22 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         };
 
         _skyOpen = new bool[cellCount];
-        _wallSkyLit = new bool[cellCount];
         _blockLight = new bool[cellCount];
         _skyLightRaw = new float[cellCount];
-        _skyLight = new float[cellCount];
         _skyLightScratch = new float[cellCount];
         _casterDist = new float[cellCount];
         _pixels = new Color32[cellCount];
         _distPixels = new Color32[cellCount];
         _emissiveAccum = new float[cellCount * 3];
         _emissivePixels = new Color32[cellCount];
-        _uploadedEmissive = new uint[cellCount];
+        _emissiveStamp = new int[cellCount];
+        _emissiveFrameStamp = 0;
+        _prevLitCells.Clear();
+        _curLitCells.Clear();
         _waterDepthRaw = new byte[cellCount];
-        _wetSurfaceRaw = new byte[cellCount];
         _waterPixels = new Color32[cellCount];
         _waterGridDirty = true;
+        _distGridDirty = true;
         _emissiveUploaded = false;
         _hasStaticLights = false;
     }
@@ -1393,7 +1430,10 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         HasWater = false;
         _waterGridDirty = true;
+        _distGridDirty = true;
         DynamicLightCount = 0;
+        _prevLitCells.Clear();
+        _curLitCells.Clear();
         _emissiveUploaded = false;
     }
 }

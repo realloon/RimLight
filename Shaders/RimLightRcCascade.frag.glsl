@@ -14,15 +14,9 @@ layout(push_constant) uniform Push {
     vec4 params;  // x = sigmaDecay, y = isTopCascade (0 or 1), z = bounceStrength, w = cascadeIndex
 } pc;
 
-const float TWO_PI = 6.28318530718;
+#include "RimLightCommon.glsl"
 
-bool isWallWorld(vec2 worldPos, ivec2 mapSize) {
-    ivec2 cell = ivec2(floor(worldPos));
-    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
-        return false;
-    }
-    return texelFetch(_WorldGrid, cell, 0).g > 0.5;
-}
+const float TWO_PI = 6.28318530718;
 
 vec4 fetchSceneWorld(vec2 worldPos, vec2 originXZ, vec2 invSpan, ivec2 cascadeSize) {
     vec2 uv = (worldPos - originXZ) * invSpan;
@@ -44,6 +38,7 @@ vec4 traceInterval(
     ivec2 mapSize,
     float texelWorld,
     float fineStep,
+    float initialSafe,
     int maxSteps,
     float sigmaDecay,
     float bounceStrength,
@@ -62,6 +57,12 @@ vec4 traceInterval(
     float lastAirT = 0.0;
     float maxDist = 6.907755 / max(sigmaDecay, 1e-4); // exp(-6.907755) == 0.001
 
+    if (initialSafe > fineStep * 1.5) {
+        float leap = min(initialSafe, segLen);
+        lastAirT = max(leap - fineStep * 0.5, 0.0);
+        t = leap;
+    }
+
     for (int i = 0; i < maxSteps; i++) {
         if (t >= segLen) {
             break;
@@ -76,26 +77,27 @@ vec4 traceInterval(
             break;
         }
 
-        ivec2 jfaCoord = clamp(ivec2(uv * vec2(jfaSize)), ivec2(0), jfaSize - 1);
-        float safe = texelFetch(_SceneSdf, jfaCoord, 0).r * texelWorld;
-        if (safe > fineStep * 1.5) {
-            float leap = min(safe, segLen - t);
-            lastAirT = t + max(leap - fineStep * 0.5, 0.0);
-            t += leap;
-            continue;
+        if (t > 0.0) {
+            ivec2 jfaCoord = clamp(ivec2(uv * vec2(jfaSize)), ivec2(0), jfaSize - 1);
+            float safe = texelFetch(_SceneSdf, jfaCoord, 0).r * texelWorld;
+            if (safe > fineStep * 1.5) {
+                float leap = min(safe, segLen - t);
+                lastAirT = t + max(leap - fineStep * 0.5, 0.0);
+                t += leap;
+                continue;
+            }
         }
 
         float stepLen = min(fineStep, segLen - t);
         vec2 samplePos = startWorld + rayDir * (t + stepLen * 0.5);
 
-        if (isWallWorld(samplePos, mapSize)) {
+        if (isWallWorld(_WorldGrid, samplePos, mapSize)) {
             // Single-sided wall bounce: sample previous GI on the facing air side to avoid cross-wall bleed.
             if (bounceStrength > 0.001 && prevMeta.z >= 4.0 && prevMeta.w >= 4.0) {
                 vec2 airPos = startWorld + rayDir * max(lastAirT, 0.0);
                 vec2 prevUv = (airPos - prevMeta.xy) / prevMeta.zw;
                 if (prevUv.x > 0.004 && prevUv.y > 0.004 && prevUv.x < 0.996 && prevUv.y < 0.996) {
-                    float pv = clamp(prevUv.y * float(prevGiH), 0.5, float(prevGiH) - 0.5) / float(prevGiH + 1);
-                    vec3 bounced = textureLod(_PrevGI, vec2(prevUv.x, pv), 0.0).rgb * bounceStrength;
+                    vec3 bounced = sampleAirGiUv(_PrevGI, prevUv, prevGiH, vec3(0.0)) * bounceStrength;
                     radiance += exp(-sigmaDecay * t) * bounced;
                 }
             }
@@ -160,7 +162,7 @@ void main() {
     vec2 startPos = probeWorld + dir * tMin;
     // Test wall occlusion at startPos rather than probeWorld so coarse c >= 1 probes on walls/boundaries
     // still act as symmetric Bilinear Fix anchors for intervals that start in open air.
-    if (isWallWorld(startPos, mapSize)) {
+    if (isWallWorld(_WorldGrid, startPos, mapSize)) {
         outColor = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -178,7 +180,7 @@ void main() {
         }
         vec2 endPos = probeWorld + dir * tMax;
         outColor = traceInterval(
-            startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 256,
+            startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, safe0, 256,
             sigma, bounce, prevMeta, prevGiH);
         return;
     }
@@ -217,7 +219,7 @@ void main() {
         vec4 local = segLen < safe0
             ? vec4(0.0, 0.0, 0.0, exp(-sigma * segLen))
             : traceInterval(
-                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, 256,
+                startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, safe0, 256,
                 sigma, bounce, prevMeta, prevGiH);
 
         if (local.a > 0.001) {

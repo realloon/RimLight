@@ -261,14 +261,10 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _lastDynCount = dynCount;
 
         if (!captureFadeSource && _giFadeProgress < 1f && !paused) {
-            var rate = Math.Clamp(Find.TickManager.TickRateMultiplier, 0.5f, 2.5f);
-            var dt = MathF.Min(UnityEngine.Time.unscaledDeltaTime, 0.05f);
-            _giFadeProgress = MathF.Min(1f, _giFadeProgress + dt * rate / RimLightMapComponent.DoorFadeDurationSec);
+            _giFadeProgress = RimLightMapComponent.AdvanceDoorFade(_giFadeProgress);
         }
 
-        var fadeT = _giFadeProgress >= 1f
-            ? 1f
-            : _giFadeProgress * _giFadeProgress * (3f - 2f * _giFadeProgress);
+        var fadeT = RimLightMapComponent.SmoothDoorFade(_giFadeProgress);
 
         // Reuse cached GI when steady; DoorClosedVersion always bumps WorldGridVersion, so captureFadeSource is false here.
         if (_convergeFrames <= 0) {

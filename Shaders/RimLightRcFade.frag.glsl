@@ -11,6 +11,8 @@ layout(push_constant) uniform Push {
     vec4 params; // x = fadeT (0..1), yzw = unused
 } pc;
 
+#include "RimLightCommon.glsl"
+
 void main() {
     ivec2 newTexSize = textureSize(_NewGI, 0);
     int newGiW = newTexSize.x;
@@ -38,11 +40,7 @@ void main() {
             vec2 worldXZ = newMeta.xy + ((vec2(rawP) + 0.5) / vec2(newGiW, newGiH)) * newMeta.zw;
             vec2 oldUv = (worldXZ - oldMeta.xy) / oldMeta.zw;
             if (oldUv.x >= 0.0 && oldUv.y >= 0.0 && oldUv.x <= 1.0 && oldUv.y <= 1.0) {
-                float ov = clamp(oldUv.y * float(oldGiH), 0.5, float(oldGiH) - 0.5) / float(oldGiH + 1);
-                vec4 oldSample = textureLod(_OldGI, vec2(oldUv.x, ov), 0.0);
-                if (oldSample.a > 0.001) {
-                    oldRgb = oldSample.rgb / oldSample.a;
-                }
+                oldRgb = sampleAirGiUv(_OldGI, oldUv, oldGiH, newVal.rgb);
             }
         }
     }

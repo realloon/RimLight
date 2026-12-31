@@ -26,6 +26,8 @@ layout(push_constant) uniform Push {
     vec4 p5;
 } pc;
 
+#include "RimLightCommon.glsl"
+
 vec3 AgxDefaultContrastApprox(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -82,16 +84,6 @@ float valueNoise2D(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-vec3 sampleAirGI(vec2 pos, vec2 giOrigin, vec2 invSpan, int giH) {
-    vec2 uv = (pos - giOrigin) * invSpan;
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-        return vec3(0.0);
-    }
-    float v = clamp(uv.y * float(giH), 0.5, float(giH) - 0.5) / float(giH + 1);
-    vec4 gi = textureLod(_RimLightGI, vec2(uv.x, v), 0.0);
-    return gi.a > 0.001 ? gi.rgb / gi.a : vec3(0.0);
-}
-
 // Exposed ground/water surface pass: Fresnel GI sheen on open water, color-only damp darkening on unroofed land.
 vec3 applySurfaceEffects(vec3 baseLin) {
     bool doWater = pc.p1.z > 0.5 && pc.p1.w > 0.001;
@@ -144,8 +136,8 @@ vec3 applySurfaceEffects(vec3 baseLin) {
             waveGrad = vec2(hR - hL, hU - hD) * 14.0;
         }
 
-        vec3 giC = sampleAirGI(worldXZ, giOrigin, invSpan, giH);
-        vec3 giPert = sampleAirGI(worldXZ + waveGrad * 0.45, giOrigin, invSpan, giH);
+        vec3 giC = sampleAirGiWorld(_RimLightGI, worldXZ, giOrigin, invSpan, giH);
+        vec3 giPert = sampleAirGiWorld(_RimLightGI, worldXZ + waveGrad * 0.45, giOrigin, invSpan, giH);
         vec3 gi = max(giC, giPert) * pc.p1.w;
         float peak = max(gi.r, max(gi.g, gi.b));
         if (peak <= 1e-4) {
@@ -197,8 +189,10 @@ void main() {
 
     lin = applySurfaceEffects(lin);
 
-    vec3 bloom = max(textureLod(_BloomTex, vUv, 0.0).rgb, vec3(0.0));
-    lin += bloom * pc.p0.x;
+    if (pc.p0.x > 0.001) {
+        vec3 bloom = max(textureLod(_BloomTex, vUv, 0.0).rgb, vec3(0.0));
+        lin += bloom * pc.p0.x;
+    }
 
     float warmth = pc.p1.x;
     vec3 balance = vec3(1.0 + warmth * 0.25, 1.0 + warmth * 0.05, 1.0 - warmth * 0.25);

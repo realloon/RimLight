@@ -11,8 +11,7 @@ layout(push_constant) uniform Push {
     vec4 mapInfo; // xy = mapSize, z = texelWorld, w = unused
 } pc;
 
-const float MAX_EMISSIVE_HDR = 16.0;
-const float EMISSION_GAIN = 44.0;
+#include "RimLightCommon.glsl"
 
 void main() {
     vec2 worldXZ = pc.window.xy + vUv * pc.window.zw;
@@ -39,10 +38,8 @@ void main() {
         float rOuter = clamp(max(0.36, texelWorld * 1.9), 0.36, 0.48);
         float dist = length(fract(worldXZ) - 0.5);
         if (dist < rOuter) {
-            float disk = 1.0 - smoothstep(rOuter * 0.45, rOuter, dist);
-            float areaNorm = (0.34 * 0.34) / (rOuter * rOuter);
             vec3 staticLin = (emEnc.rgb * emEnc.rgb) * MAX_EMISSIVE_HDR;
-            linearEm = staticLin * (EMISSION_GAIN * areaNorm * disk);
+            linearEm = staticLin * emitterDiskProfile(dist, rOuter);
         }
     }
 

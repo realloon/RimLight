@@ -10,18 +10,12 @@ layout(push_constant) uniform Push {
     vec4 bounds; // xy = originXZ, zw = spanXZ (embedded into top metadata row y == probeSide.y)
 } pc;
 
-bool isWallWorld(vec2 worldPos, ivec2 mapSize) {
-    ivec2 cell = ivec2(floor(worldPos));
-    if (cell.x < 0 || cell.y < 0 || cell.x >= mapSize.x || cell.y >= mapSize.y) {
-        return false;
-    }
-    return texelFetch(_WorldGrid, cell, 0).g > 0.5;
-}
+#include "RimLightCommon.glsl"
 
 vec4 sampleProbeIrradiance(ivec2 p, ivec2 probeSide, ivec2 mapSize) {
     p = clamp(p, ivec2(0), probeSide - 1);
     vec2 probeWorld = pc.bounds.xy + ((vec2(p) + 0.5) / vec2(probeSide)) * pc.bounds.zw;
-    if (isWallWorld(probeWorld, mapSize)) {
+    if (isWallWorld(_WorldGrid, probeWorld, mapSize)) {
         return vec4(0.0, 0.0, 0.0, 0.0);
     }
 

@@ -13,7 +13,7 @@ layout(push_constant) uniform Push {
     vec4 mapInfo;      // xy = mapWidth, mapHeight, zw = unused
 } pc;
 
-const float EMISSION_GAIN = 44.0;
+#include "RimLightCommon.glsl"
 
 void main() {
     float rOuter = vLightPosRad.z;
@@ -29,8 +29,5 @@ void main() {
         discard;
     }
 
-    // Identical smooth emitter disk profile & area normalization as static lamps in RimLightRcSeed
-    float disk = 1.0 - smoothstep(rOuter * 0.45, rOuter, dist);
-    float areaNorm = (0.34 * 0.34) / (rOuter * rOuter);
-    outColor = vec4(vLightColor * (EMISSION_GAIN * areaNorm * disk), 0.0);
+    outColor = vec4(vLightColor * emitterDiskProfile(dist, rOuter), 0.0);
 }
