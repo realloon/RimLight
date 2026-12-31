@@ -262,8 +262,11 @@ vec3 computeSkyLighting(vec2 worldXZ, ivec2 mapSize) {
     float nightScale = mix(1.0, mix(1.0, 0.28, u._RimLightLighting.w), nightFactor);
 
     vec3 skyColor = u._Color.rgb * u._RimLightLighting.z * nightScale;
-    // Matches vanilla RoofedAreaMinSkyCover = 100 (1 - 100/255 = 155/255) at IndoorAmbient = 1.0.
-    vec3 indoorBase = skyColor * ((155.0 / 255.0) * u._RimLightEnv.x);
+    // Closed roofed rooms stay decoupled from the day/night cycle and weather tint,
+    // capped only by exterior sky luminance so extreme darkness events never invert indoor/outdoor brightness.
+    float skyLum = dot(skyColor, vec3(0.2126, 0.7152, 0.0722));
+    float indoorLevel = min((155.0 / 255.0) * u._RimLightEnv.x, skyLum);
+    vec3 indoorBase = vec3(0.94, 0.97, 1.04) * indoorLevel;
     float spill = clamp((skyVis - 0.08) / 0.92, 0.0, 1.0);
     vec4 selfData = fetchCell(ivec2(floor(worldXZ)), mapSize);
 

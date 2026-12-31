@@ -17,7 +17,7 @@ public sealed class RimLightSettings : ModSettings {
     private const bool DefaultSkyLightEnabled = true;
     private const float DefaultSkyLightIntensity = 1.00f;
     private const float DefaultNightDarkness = 0.25f;
-    private const float DefaultIndoorAmbient = 0.35f;
+    private const float DefaultIndoorAmbient = 0.70f;
 
     private const bool DefaultSunShadowsEnabled = true;
     private const float DefaultSunShadowStrength = 0.70f;
