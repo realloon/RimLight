@@ -17,6 +17,7 @@ layout(push_constant) uniform Push {
 #include "RimLightCommon.glsl"
 
 const float TWO_PI = 6.28318530718;
+const float MAX_OPTICAL_DEPTH = 5.2; // exp(-5.2) ~= 0.0055; beyond this, 2D point-light radiance is sub-visible
 
 vec4 fetchSceneWorld(vec2 worldPos, vec2 originXZ, vec2 invSpan, ivec2 cascadeSize) {
     vec2 uv = (worldPos - originXZ) * invSpan;
@@ -41,6 +42,7 @@ vec4 traceInterval(
     float initialSafe,
     int maxSteps,
     float sigmaDecay,
+    float remainingReach,
     float bounceStrength,
     vec4 prevMeta,
     int prevGiH
@@ -55,7 +57,6 @@ vec4 traceInterval(
     vec3 radiance = vec3(0.0);
     float t = 0.0;
     float lastAirT = 0.0;
-    float maxDist = 6.907755 / max(sigmaDecay, 1e-4); // exp(-6.907755) == 0.001
 
     if (initialSafe > fineStep * 1.5) {
         float leap = min(initialSafe, segLen);
@@ -67,7 +68,7 @@ vec4 traceInterval(
         if (t >= segLen) {
             break;
         }
-        if (t >= maxDist) {
+        if (t >= remainingReach) {
             return vec4(radiance, 0.0);
         }
 
@@ -148,10 +149,17 @@ void main() {
     float tMin = (c == 0) ? 0.0 : baseTiles * (pow4c - 1.0) / 3.0;
     float tMax = baseTiles * (pow4c * 4.0 - 1.0) / 3.0;
 
-    // Cap step <= 0.45 tiles so rays never skip 1-tile walls.
-    float fineStep = (c >= 3) ? clamp(texelWorld * 1.5, 0.25, 0.45) : min(texelWorld, 0.45);
+    // Cap step <= 0.45 tiles so rays never skip 1-tile walls or 0.72+ tile emitter disks.
+    float fineStep = (c >= 3)
+        ? 0.45
+        : (c == 0 ? clamp(texelWorld * 2.0, 0.16, 0.35) : clamp(texelWorld * 3.0, 0.28, 0.45));
     float sigma = pc.params.x;
     float bounce = pc.params.z;
+    float remainingReach = max(MAX_OPTICAL_DEPTH / max(sigma, 1e-4) - tMin, 0.0);
+    if (remainingReach <= 1e-4) {
+        outColor = vec4(0.0);
+        return;
+    }
 
     ivec2 prevTexSize = textureSize(_PrevGI, 0);
     int prevGiH = prevTexSize.y - 1;
@@ -160,6 +168,12 @@ void main() {
         : vec4(0.0);
 
     vec2 startPos = probeWorld + dir * tMin;
+    vec2 startUv = (startPos - originXZ) * invSpan;
+    if (startUv.x < 0.0 || startUv.y < 0.0 || startUv.x >= 1.0 || startUv.y >= 1.0) {
+        outColor = vec4(0.0);
+        return;
+    }
+
     // Test wall occlusion at startPos rather than probeWorld so coarse c >= 1 probes on walls/boundaries
     // still act as symmetric Bilinear Fix anchors for intervals that start in open air.
     if (isWallWorld(_WorldGrid, startPos, mapSize)) {
@@ -167,21 +181,18 @@ void main() {
         return;
     }
 
-    vec2 startUv = (startPos - originXZ) * invSpan;
-    float safe0 = (startUv.x >= 0.0 && startUv.y >= 0.0 && startUv.x < 1.0 && startUv.y < 1.0)
-        ? texelFetch(_SceneSdf, clamp(ivec2(startUv * vec2(jfaSize)), ivec2(0), jfaSize - 1), 0).r * texelWorld
-        : 0.0;
+    float safe0 = texelFetch(_SceneSdf, clamp(ivec2(startUv * vec2(jfaSize)), ivec2(0), jfaSize - 1), 0).r * texelWorld;
 
     if (pc.params.y > 0.5) {
-        float topLen = tMax - tMin;
+        float topLen = min(tMax - tMin, remainingReach);
         if (topLen < safe0) {
             outColor = vec4(0.0, 0.0, 0.0, exp(-sigma * topLen));
             return;
         }
-        vec2 endPos = probeWorld + dir * tMax;
+        vec2 endPos = startPos + dir * topLen;
         outColor = traceInterval(
             startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, safe0, 256,
-            sigma, bounce, prevMeta, prevGiH);
+            sigma, remainingReach, bounce, prevMeta, prevGiH);
         return;
     }
 
@@ -217,10 +228,10 @@ void main() {
         // 256 steps covers Ultra's 6-cascade c = 4 worst-case corridor (~201 steps at 256-tile span).
         float segLen = length(endPos - startPos);
         vec4 local = segLen < safe0
-            ? vec4(0.0, 0.0, 0.0, exp(-sigma * segLen))
+            ? vec4(0.0, 0.0, 0.0, segLen <= remainingReach ? exp(-sigma * segLen) : 0.0)
             : traceInterval(
                 startPos, endPos, originXZ, invSpan, cascadeSize, jfaSize, mapSize, texelWorld, fineStep, safe0, 256,
-                sigma, bounce, prevMeta, prevGiH);
+                sigma, remainingReach, bounce, prevMeta, prevGiH);
 
         if (local.a > 0.001) {
             vec4 parentAvg = (

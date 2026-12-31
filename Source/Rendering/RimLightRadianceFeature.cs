@@ -13,6 +13,9 @@ namespace RimLight.Rendering;
 internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private const int MaxJfaPasses = 7; // 1 seed init + up to 6 jump steps (32..1 at 1024 Ultra)
     private const int MaxCascades = 6; // 4 (Performance 256), 5 (Standard 512), 6 (Ultra 1024)
+    private const float MaxOpticalDepth = 5.2f; // matches MAX_OPTICAL_DEPTH in RimLightRcCascade.frag.glsl
+    private const int BounceRefineCount = 2;
+    private const int BounceCooldownFrames = 2;
 
     private static readonly int GiTexPropId = ShaderPropertyId.GetOrCreate("_RimLightGI");
 
@@ -24,6 +27,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         int CascadeW,
         int CascadeH,
         int NumCascades,
+        int CascadeStart,
+        int CascadeEnd,
         int JfaMaxJump,
         float OriginX,
         float OriginZ,
@@ -32,7 +37,10 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         float BounceStrength,
         float SigmaDecay,
         float MapWidth,
-        float MapHeight);
+        float MapHeight,
+        bool IsNewSolve,
+        bool ReuseSceneAndJfa,
+        bool RunResolve);
 
     private sealed record FrameWork(
         RcSnapshot? Rc,
@@ -120,7 +128,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private RenderTexture[] _sceneTex = [];
     private RenderTexture[] _jfaA = [];
     private RenderTexture[] _jfaB = [];
-    private RenderTexture[] _jfaFinal = [];
+    private RenderTexture?[] _jfaFinal = [];
     private RenderTexture[] _rcA = [];
     private RenderTexture[] _rcB = [];
     private RenderTexture[] _giTargets = [];
@@ -146,9 +154,19 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
     private int _prevCascadeH;
     private bool _hasPrevGi;
     private bool _hadDynamicLights;
-    private int _convergeFrames;
-    private int _lastGiFrame = -1;
+    private bool _needsPrimarySolve;
+    private bool _hasCachedScene;
+    private int _bounceRefinesLeft;
+    private int _bounceCooldown;
+    private RcSnapshot? _inFlightStage2;
+    private RcSnapshot? _inFlightStage3;
+    private bool _inFlightCaptureFadeSource;
+    private bool _pendingCaptureFadeSource;
+    private int _lastSceneSlot = -1;
+    private int _lastRcSlot = -1;
+    private int _lastGiSlot = -1;
     private int _lastDisplayFrame = -1;
+    private bool _reusedSceneThisFrame;
     private float _giFadeProgress = 1f;
     private bool _fadeDisplayActive;
     private bool _disposed;
@@ -191,12 +209,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         var worldGpu = comp.WorldGridTexture?.GpuResource;
         var emissiveGpu = comp.EmissiveGridTexture?.GpuResource;
         if (!comp.GiWindowReady || worldGpu == null || emissiveGpu == null) {
-            _hasPrevGi = false;
-            _hadDynamicLights = false;
-            _convergeFrames = 0;
-            _lastDynCount = 0;
-            _giFadeProgress = 1f;
-            _fadeDisplayActive = false;
+            ResetSolveState();
             return null;
         }
 
@@ -217,79 +230,134 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                             || MathF.Abs(spanX - _prevSpanX) > 0.5f
                             || MathF.Abs(spanZ - _prevSpanZ) > 0.5f;
         var reloadVersion = Volatile.Read(ref _shaderReloadCount);
-        var sceneChanged = mapChanged
-                           || _lastWorldVersion != comp.WorldGridVersion
-                           || _lastEmissiveVersion != comp.EmissiveGridVersion
-                           || windowChanged
-                           || MathF.Abs(s.IndirectBounce - _lastBounce) > 0.0001f
-                           || MathF.Abs(s.PointLightRadiusScale - _lastRadiusScale) > 0.0001f
-                           || _lastReloadVersion != reloadVersion;
+        var reloadChanged = _lastReloadVersion != reloadVersion;
+        var sceneInputsChanged = mapChanged
+                                 || _lastWorldVersion != comp.WorldGridVersion
+                                 || _lastEmissiveVersion != comp.EmissiveGridVersion
+                                 || windowChanged
+                                 || MathF.Abs(s.PointLightRadiusScale - _lastRadiusScale) > 0.0001f
+                                 || reloadChanged;
+        var bounceChanged = MathF.Abs(s.IndirectBounce - _lastBounce) > 0.0001f;
+        var hasBounce = s.IndirectBounce > 0.001f;
 
-        var captureFadeSource = false;
         if (mapChanged || aspectChanged) {
             _giFadeProgress = 1f;
             _fadeDisplayActive = false;
+            _pendingCaptureFadeSource = false;
+            _inFlightCaptureFadeSource = false;
+            _inFlightStage2 = null;
+            _inFlightStage3 = null;
             _lastDoorClosedVersion = comp.DoorClosedVersion;
         } else if (_lastDoorClosedVersion != comp.DoorClosedVersion) {
             _lastDoorClosedVersion = comp.DoorClosedVersion;
             if (_hasPrevGi) {
-                _giFadeProgress = 0f;
-                _fadeDisplayActive = true;
-                captureFadeSource = true;
+                _pendingCaptureFadeSource = true;
             }
         }
 
         var paused = Find.TickManager.Paused;
         var dynCount = comp.DynamicLightCount;
-        // Converge 4 frames for 1-bounce stability before sleeping; update every frame while projectiles move
-        // (ExactPosition interpolates per frame) plus 3 trailing frames to clear residual bounce.
-        if (sceneChanged) {
-            _convergeFrames = s.IndirectBounce > 0.001f ? 4 : 1;
+        var activeProjectiles = dynCount > 0 && (!paused || dynCount != _lastDynCount);
+
+        // Abort an in-flight static slice if shaders reloaded or live projectiles require 0-latency single-frame output.
+        if ((_inFlightStage2 != null || _inFlightStage3 != null) && (reloadChanged || activeProjectiles)) {
+            _inFlightStage2 = null;
+            _inFlightStage3 = null;
+            _pendingCaptureFadeSource |= _inFlightCaptureFadeSource;
+            _inFlightCaptureFadeSource = false;
+        }
+
+        // Static updates split across 3 frames (when a valid previous GI exists) and pace bounce refinements
+        // while reusing cached Scene + JFA. Dynamic projectiles and target reallocations solve in 1 frame.
+        if (sceneInputsChanged) {
+            _needsPrimarySolve = true;
+            _bounceRefinesLeft = hasBounce ? BounceRefineCount : 0;
+            _bounceCooldown = _hasPrevGi && !mapChanged && !aspectChanged ? BounceCooldownFrames : 0;
+            _hasCachedScene = false;
+        } else if (bounceChanged) {
+            _bounceRefinesLeft = hasBounce ? Math.Max(_bounceRefinesLeft, BounceRefineCount) : 1;
+            _bounceCooldown = 0;
         }
 
         if (dynCount > 0) {
-            if (!paused || dynCount != _lastDynCount) {
-                _convergeFrames = Math.Max(_convergeFrames, 1);
+            if (activeProjectiles) {
+                _needsPrimarySolve = true;
+                _bounceRefinesLeft = 0;
+                _bounceCooldown = 0;
+                _hasCachedScene = false;
             }
 
             _hadDynamicLights = true;
         } else if (_hadDynamicLights) {
             _hadDynamicLights = false;
-            _convergeFrames = Math.Max(_convergeFrames, s.IndirectBounce > 0.001f ? 3 : 1);
+            _needsPrimarySolve = true;
+            _bounceRefinesLeft = hasBounce ? 1 : 0;
+            _bounceCooldown = BounceCooldownFrames;
+            _hasCachedScene = false;
         }
 
         _lastDynCount = dynCount;
 
-        if (!captureFadeSource && _giFadeProgress < 1f && !paused) {
-            _giFadeProgress = RimLightMapComponent.AdvanceDoorFade(_giFadeProgress);
+        // Finish remaining stages of an in-flight 3-frame solve before starting newer static changes (prevents starvation).
+        // Refresh WorldGrid/EmissiveGrid from the current frame so deferred Texture2D.Apply() disposal can never cause UAF.
+        if (_inFlightStage2 is { } stage2Snap) {
+            _inFlightStage2 = null;
+            var stage2FadeT = StepDoorFade(startNewFade: false, paused);
+            var liveStage2 = stage2Snap with { WorldGrid = worldGpu, EmissiveGrid = emissiveGpu };
+            return new FrameWork(liveStage2, CaptureFadeSource: false, stage2FadeT);
         }
 
-        var fadeT = RimLightMapComponent.SmoothDoorFade(_giFadeProgress);
+        if (_inFlightStage3 is { } stage3Snap) {
+            _inFlightStage3 = null;
+            var stage3CaptureFade = _inFlightCaptureFadeSource;
+            _inFlightCaptureFadeSource = false;
+            var stage3FadeT = StepDoorFade(stage3CaptureFade, paused);
+            var liveStage3 = stage3Snap with { WorldGrid = worldGpu, EmissiveGrid = emissiveGpu };
+            return new FrameWork(liveStage3, stage3CaptureFade, stage3FadeT);
+        }
 
-        // Reuse cached GI when steady; DoorClosedVersion always bumps WorldGridVersion, so captureFadeSource is false here.
-        if (_convergeFrames <= 0) {
-            if (!_fadeDisplayActive) {
+        var runSolve = false;
+        var reuseSceneAndJfa = false;
+        if (_needsPrimarySolve) {
+            runSolve = true;
+            _needsPrimarySolve = false;
+        } else if (_bounceRefinesLeft > 0) {
+            if (_bounceCooldown > 0) {
+                _bounceCooldown--;
+            } else {
+                runSolve = true;
+                reuseSceneAndJfa = _hasCachedScene;
+                _bounceRefinesLeft--;
+                if (_bounceRefinesLeft > 0) {
+                    _bounceCooldown = BounceCooldownFrames;
+                }
+            }
+        }
+
+        // Reuse cached GI when steady or idling between bounce refinements.
+        if (!runSolve) {
+            var wasFadeActive = _fadeDisplayActive;
+            var idleFadeT = StepDoorFade(startNewFade: false, paused);
+            if (!wasFadeActive) {
                 return null;
             }
 
-            if (fadeT >= 1f) {
-                _fadeDisplayActive = false;
+            if (idleFadeT >= 1f) {
                 return new FrameWork(null, CaptureFadeSource: false, FadeT: 1f);
             }
 
             return paused
                 ? null
-                : new FrameWork(null, CaptureFadeSource: false, FadeT: fadeT);
+                : new FrameWork(null, CaptureFadeSource: false, FadeT: idleFadeT);
         }
-
-        _convergeFrames--;
 
         if (mapChanged || aspectChanged) {
             _lastMap = map;
             _hasPrevGi = false;
         }
 
-        var bounce = _hasPrevGi ? s.IndirectBounce : 0f;
+        var hadValidPrevGi = _hasPrevGi;
+        var bounce = hadValidPrevGi ? s.IndirectBounce : 0f;
 
         _lastWorldVersion = comp.WorldGridVersion;
         _lastEmissiveVersion = comp.EmissiveGridVersion;
@@ -303,6 +371,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _prevCascadeW = cascadeW;
         _prevCascadeH = cascadeH;
         _hasPrevGi = true;
+        _hasCachedScene = dynCount == 0;
 
         var staging = _dynEmitterStagingRing[_frameRingCursor++ & 3];
         if (dynCount > 0) {
@@ -311,8 +380,65 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
 
         var sigmaDecay = 0.065f / MathF.Max(s.PointLightRadiusScale, 0.35f);
         var majorTex = Math.Max(cascadeW, cascadeH);
-        var numCascades = majorTex <= 256 ? 4 : majorTex >= 1024 ? 6 : 5;
+        var maxCascades = majorTex <= 256 ? 4 : majorTex >= 1024 ? 6 : 5;
+        var numCascades = ComputeActiveCascades(maxCascades, spanX / cascadeW, sigmaDecay);
         var jfaMaxJump = majorTex <= 256 ? 8 : majorTex >= 1024 ? 32 : 16;
+
+        // Never slice when targets are created/reallocated (DisposeTargets clears _giWrapper until Resolve runs).
+        var sliceAcross3Frames = hadValidPrevGi && dynCount == 0 && numCascades >= 3;
+        var solveCapturesFade = _pendingCaptureFadeSource;
+        _pendingCaptureFadeSource = false;
+
+        if (sliceAcross3Frames) {
+            // Balanced 3-frame split:
+            //   Frame 1: Seed + JFA + top cascade (c = N-1)
+            //   Frame 2: heaviest sub-top cascade (c = N-2, 4-ray Bilinear Fix)
+            //   Frame 3: remaining lower cascades (c = N-3..0) + Resolve
+            var top = numCascades - 1;
+            var subTop = numCascades - 2;
+            var stage1Snap = new RcSnapshot(
+                worldGpu,
+                emissiveGpu,
+                staging,
+                dynCount,
+                cascadeW,
+                cascadeH,
+                numCascades,
+                CascadeStart: top,
+                CascadeEnd: top,
+                jfaMaxJump,
+                originX,
+                originZ,
+                spanX,
+                spanZ,
+                bounce,
+                sigmaDecay,
+                map.Size.x,
+                map.Size.z,
+                IsNewSolve: true,
+                ReuseSceneAndJfa: reuseSceneAndJfa,
+                RunResolve: false);
+
+            _inFlightStage2 = stage1Snap with {
+                CascadeStart = subTop,
+                CascadeEnd = subTop,
+                IsNewSolve = false,
+                ReuseSceneAndJfa = true,
+                RunResolve = false
+            };
+            _inFlightStage3 = stage1Snap with {
+                CascadeStart = subTop - 1,
+                CascadeEnd = 0,
+                IsNewSolve = false,
+                ReuseSceneAndJfa = true,
+                RunResolve = true
+            };
+            _inFlightCaptureFadeSource = solveCapturesFade;
+            var stage1FadeT = StepDoorFade(startNewFade: false, paused);
+            return new FrameWork(stage1Snap, CaptureFadeSource: false, stage1FadeT);
+        }
+
+        var fadeT = StepDoorFade(solveCapturesFade, paused);
         var rcSnap = new RcSnapshot(
             worldGpu,
             emissiveGpu,
@@ -321,6 +447,8 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             cascadeW,
             cascadeH,
             numCascades,
+            CascadeStart: numCascades - 1,
+            CascadeEnd: 0,
             jfaMaxJump,
             originX,
             originZ,
@@ -329,13 +457,12 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             bounce,
             sigmaDecay,
             map.Size.x,
-            map.Size.z);
+            map.Size.z,
+            IsNewSolve: true,
+            ReuseSceneAndJfa: reuseSceneAndJfa,
+            RunResolve: true);
 
-        if (fadeT >= 1f) {
-            _fadeDisplayActive = false;
-        }
-
-        return new FrameWork(rcSnap, captureFadeSource, fadeT);
+        return new FrameWork(rcSnap, solveCapturesFade, fadeT);
     }
 
     public void OnRenderTargetRebuilt(IRenderTarget renderTarget) {
@@ -361,23 +488,67 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _stampPass.Invalidate();
     }
 
+    private static int ComputeActiveCascades(int maxCascades, float texelWorld, float sigmaDecay) {
+        var maxReach = MaxOpticalDepth / sigmaDecay;
+        var baseTiles = MathF.Min(texelWorld, 0.32f);
+        var count = maxCascades;
+        while (count > 1) {
+            var top = count - 1;
+            var topTMin = baseTiles * ((1 << (2 * top)) - 1) / 3f;
+            if (topTMin < maxReach) {
+                break;
+            }
+
+            count--;
+        }
+
+        return count;
+    }
+
+    private float StepDoorFade(bool startNewFade, bool paused) {
+        if (startNewFade) {
+            _giFadeProgress = 0f;
+            _fadeDisplayActive = true;
+        } else if (_giFadeProgress < 1f && !paused) {
+            _giFadeProgress = RimLightMapComponent.AdvanceDoorFade(_giFadeProgress);
+        }
+
+        var fadeT = RimLightMapComponent.SmoothDoorFade(_giFadeProgress);
+        if (fadeT >= 1f) {
+            _fadeDisplayActive = false;
+        }
+
+        return fadeT;
+    }
+
+    private void ResetSolveState() {
+        _lastDynCount = 0;
+        _hasPrevGi = false;
+        _hadDynamicLights = false;
+        _needsPrimarySolve = false;
+        _hasCachedScene = false;
+        _bounceRefinesLeft = 0;
+        _bounceCooldown = 0;
+        _inFlightStage2 = null;
+        _inFlightStage3 = null;
+        _inFlightCaptureFadeSource = false;
+        _pendingCaptureFadeSource = false;
+        _giFadeProgress = 1f;
+        _fadeDisplayActive = false;
+    }
+
     private void ResetState() {
         _lastMap = null;
         _lastWorldVersion = -1;
         _lastDoorClosedVersion = -1;
         _lastEmissiveVersion = -1;
         _lastReloadVersion = -1;
-        _lastDynCount = 0;
-        _hasPrevGi = false;
-        _hadDynamicLights = false;
-        _convergeFrames = 0;
-        _giFadeProgress = 1f;
-        _fadeDisplayActive = false;
+        ResetSolveState();
     }
 
     private void EnsureTargets(in FrameContext ctx, int cascadeW, int cascadeH) {
         var framesInFlight = Math.Max(1, ctx.RenderContext.FramesInFlight);
-        if (_giTargets.Length == framesInFlight
+        if (_giDisplayTargets.Length == framesInFlight
             && _allocatedCascadeW == cascadeW
             && _allocatedCascadeH == cascadeH) {
             return;
@@ -396,14 +567,16 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         var jfaH = cascadeH >> 2;
         var giW = cascadeW >> 1;
         var giH = cascadeH >> 1;
+        // Cross-frame cached & 3-frame sliced targets use framesInFlight + 1 slots so writes never race with reads.
+        var cacheSlots = framesInFlight + 1;
 
-        _sceneTex = new RenderTexture[framesInFlight];
-        _jfaA = new RenderTexture[framesInFlight];
-        _jfaB = new RenderTexture[framesInFlight];
-        _jfaFinal = new RenderTexture[framesInFlight];
-        _rcA = new RenderTexture[framesInFlight];
-        _rcB = new RenderTexture[framesInFlight];
-        _giTargets = new RenderTexture[framesInFlight];
+        _sceneTex = new RenderTexture[cacheSlots];
+        _jfaA = new RenderTexture[cacheSlots];
+        _jfaB = new RenderTexture[cacheSlots];
+        _jfaFinal = new RenderTexture?[cacheSlots];
+        _rcA = new RenderTexture[cacheSlots];
+        _rcB = new RenderTexture[cacheSlots];
+        _giTargets = new RenderTexture[cacheSlots];
         _giDisplayTargets = new RenderTexture[framesInFlight];
         _giFadeSource = new RenderTexture(
             giW,
@@ -413,57 +586,59 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             wrap: RenderTextureWrap.Clamp,
             name: "RimLightGIFadeSource");
 
-        for (var f = 0; f < framesInFlight; f++) {
-            _sceneTex[f] = new RenderTexture(
+        for (var s = 0; s < cacheSlots; s++) {
+            _sceneTex[s] = new RenderTexture(
                 cascadeW,
                 cascadeH,
                 VkFormat.R16G16B16A16SFloat,
                 filter: RenderTextureFilter.Point,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightRcScene_{f}");
+                name: $"RimLightRcScene_{s}");
 
-            _jfaA[f] = new RenderTexture(
+            _jfaA[s] = new RenderTexture(
                 jfaW,
                 jfaH,
                 VkFormat.R16G16SFloat,
                 filter: RenderTextureFilter.Point,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightRcJfaA_{f}");
+                name: $"RimLightRcJfaA_{s}");
 
-            _jfaB[f] = new RenderTexture(
+            _jfaB[s] = new RenderTexture(
                 jfaW,
                 jfaH,
                 VkFormat.R16G16SFloat,
                 filter: RenderTextureFilter.Point,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightRcJfaB_{f}");
+                name: $"RimLightRcJfaB_{s}");
 
-            _rcA[f] = new RenderTexture(
+            _rcA[s] = new RenderTexture(
                 cascadeW,
                 cascadeH,
                 VkFormat.R16G16B16A16SFloat,
                 filter: RenderTextureFilter.Point,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightRcA_{f}");
+                name: $"RimLightRcA_{s}");
 
-            _rcB[f] = new RenderTexture(
+            _rcB[s] = new RenderTexture(
                 cascadeW,
                 cascadeH,
                 VkFormat.R16G16B16A16SFloat,
                 filter: RenderTextureFilter.Point,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightRcB_{f}");
+                name: $"RimLightRcB_{s}");
 
             // Row y == giH embeds integer vec4(originX, originZ, spanX, spanZ) directly in the VkImage
             // (exact in float16 up to +/-2048), avoiding 1-frame pan/zoom drift from MainThread uniform updates.
-            _giTargets[f] = new RenderTexture(
+            _giTargets[s] = new RenderTexture(
                 giW,
                 giH + 1,
                 VkFormat.R16G16B16A16SFloat,
                 filter: RenderTextureFilter.Bilinear,
                 wrap: RenderTextureWrap.Clamp,
-                name: $"RimLightGI_{f}");
+                name: $"RimLightGI_{s}");
+        }
 
+        for (var f = 0; f < framesInFlight; f++) {
             _giDisplayTargets[f] = new RenderTexture(
                 giW,
                 giH + 1,
@@ -518,8 +693,11 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         _giDisplayTargets = [];
         _allocatedCascadeW = 0;
         _allocatedCascadeH = 0;
-        _lastGiFrame = -1;
+        _lastSceneSlot = -1;
+        _lastRcSlot = -1;
+        _lastGiSlot = -1;
         _lastDisplayFrame = -1;
+        _reusedSceneThisFrame = false;
     }
 
     private sealed class RcSeedPass(RimLightRadianceFeature owner)
@@ -535,8 +713,23 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             }
 
             owner.EnsureTargets(in ctx, snap.CascadeW, snap.CascadeH);
-            var frame = ctx.SubmissionFrameIndex;
-            var sceneTex = owner._sceneTex[frame];
+            if (!snap.IsNewSolve) {
+                owner._reusedSceneThisFrame = true;
+                return;
+            }
+
+            owner._lastRcSlot = (owner._lastRcSlot + 1) % owner._rcA.Length;
+            if (snap.ReuseSceneAndJfa
+                && (uint)owner._lastSceneSlot < (uint)owner._sceneTex.Length
+                && owner._jfaFinal[owner._lastSceneSlot] != null) {
+                owner._reusedSceneThisFrame = true;
+                return;
+            }
+
+            owner._reusedSceneThisFrame = false;
+            var slot = (owner._lastSceneSlot + 1) % owner._sceneTex.Length;
+            owner._lastSceneSlot = slot;
+            var sceneTex = owner._sceneTex[slot];
 
             SetInput(0, snap.WorldGrid, sceneTex.Sampler);
             SetInput(1, snap.EmissiveGrid, sceneTex.Sampler);
@@ -594,16 +787,20 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
         public bool PreBackbuffer => true;
 
         public void Record(in FrameContext ctx, object? featurePayload) {
-            if (_disposed || featurePayload is not FrameWork { Rc: { } snap } || snap.DynEmitterCount <= 0) {
+            if (_disposed
+                || owner._reusedSceneThisFrame
+                || featurePayload is not FrameWork { Rc: { } snap }
+                || snap.DynEmitterCount <= 0) {
                 return;
             }
 
             var frame = ctx.SubmissionFrameIndex;
-            if ((uint)frame >= (uint)owner._sceneTex.Length) {
+            var slot = owner._lastSceneSlot;
+            if ((uint)slot >= (uint)owner._sceneTex.Length) {
                 return;
             }
 
-            var sceneTex = owner._sceneTex[frame];
+            var sceneTex = owner._sceneTex[slot];
             EnsureInitialized(in ctx, sceneTex.ColorFormat);
 
             var device = _device!;
@@ -878,19 +1075,22 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             maxPassesPerFrame: MaxJfaPasses) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not FrameWork { Rc: { } snap } || (uint)frame >= (uint)owner._jfaA.Length) {
+            var slot = owner._lastSceneSlot;
+            if (owner._reusedSceneThisFrame
+                || featurePayload is not FrameWork { Rc: { } snap }
+                || (uint)slot >= (uint)owner._jfaA.Length) {
                 return;
             }
 
-            var jfaA = owner._jfaA[frame];
-            var jfaB = owner._jfaB[frame];
+            var jfaA = owner._jfaA[slot];
+            var jfaB = owner._jfaB[slot];
 
             EnsureInitialized(in ctx, jfaA.ColorFormat);
             BeginFrame(frame);
 
             var initPush = new JfaPush { JumpStep = 0f, IsFinalPass = 0f, FallbackSafeTexels = 0f };
             SetPushConstants(in initPush);
-            SetInput(0, owner._sceneTex[frame]);
+            SetInput(0, owner._sceneTex[slot]);
             RecordPass(ctx.CommandBuffer, frame, jfaA);
 
             var fallbackSafe = (snap.JfaMaxJump * 2 - 1) * 4f - 8f;
@@ -908,7 +1108,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 (src, dst) = (dst, src);
             }
 
-            owner._jfaFinal[frame] = src;
+            owner._jfaFinal[slot] = src;
         }
     }
 
@@ -922,27 +1122,32 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             maxPassesPerFrame: MaxCascades) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
             var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not FrameWork { Rc: { } snap } || (uint)frame >= (uint)owner._sceneTex.Length) {
+            var sceneSlot = owner._lastSceneSlot;
+            var rcSlot = owner._lastRcSlot;
+            if (featurePayload is not FrameWork { Rc: { } snap }
+                || (uint)rcSlot >= (uint)owner._rcA.Length
+                || (uint)sceneSlot >= (uint)owner._sceneTex.Length
+                || owner._jfaFinal[sceneSlot] is not { } jfaTex) {
                 return;
             }
 
-            var sceneTex = owner._sceneTex[frame];
-            var rcA = owner._rcA[frame];
-            var rcB = owner._rcB[frame];
+            var sceneTex = owner._sceneTex[sceneSlot];
+            var rcA = owner._rcA[rcSlot];
+            var rcB = owner._rcB[rcSlot];
 
             EnsureInitialized(in ctx, rcA.ColorFormat);
             BeginFrame(frame);
 
-            var prevGiFrame = owner._lastGiFrame;
-            var usePrevGi = (uint)prevGiFrame < (uint)owner._giTargets.Length && snap.BounceStrength > 0.001f;
-            var prevGiTex = usePrevGi ? owner._giTargets[prevGiFrame] : sceneTex;
+            var prevGiSlot = owner._lastGiSlot;
+            var usePrevGi = (uint)prevGiSlot < (uint)owner._giTargets.Length && snap.BounceStrength > 0.001f;
+            var prevGiTex = usePrevGi ? owner._giTargets[prevGiSlot] : sceneTex;
 
             SetInput(0, sceneTex);
-            SetInput(1, owner._jfaFinal[frame]);
+            SetInput(1, jfaTex);
             SetInput(3, prevGiTex);
             SetInput(4, snap.WorldGrid, sceneTex.Sampler);
 
-            for (var c = snap.NumCascades - 1; c >= 0; c--) {
+            for (var c = snap.CascadeStart; c >= snap.CascadeEnd; c--) {
                 var isTop = c == snap.NumCascades - 1;
                 // Even cascades write rcA, odd write rcB -> final Cascade 0 always lands in rcA.
                 var dst = (c & 1) == 0 ? rcA : rcB;
@@ -973,8 +1178,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             BlendState.Opaque,
             pushConstantSize: Marshal.SizeOf<ResolvePush>()) {
         public override void Record(in FrameContext ctx, object? featurePayload) {
-            var frame = ctx.SubmissionFrameIndex;
-            if (featurePayload is not FrameWork work || (uint)frame >= (uint)owner._giTargets.Length) {
+            if (featurePayload is not FrameWork work || (uint)owner._lastRcSlot >= (uint)owner._rcA.Length) {
                 return;
             }
 
@@ -983,19 +1187,21 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
                 if ((uint)owner._lastDisplayFrame < (uint)owner._giDisplayTargets.Length) {
                     (owner._giFadeSource, owner._giDisplayTargets[owner._lastDisplayFrame]) =
                         (owner._giDisplayTargets[owner._lastDisplayFrame], owner._giFadeSource);
-                } else if ((uint)owner._lastGiFrame < (uint)owner._giTargets.Length) {
-                    (owner._giFadeSource, owner._giTargets[owner._lastGiFrame]) =
-                        (owner._giTargets[owner._lastGiFrame], owner._giFadeSource);
+                } else if ((uint)owner._lastGiSlot < (uint)owner._giTargets.Length) {
+                    (owner._giFadeSource, owner._giTargets[owner._lastGiSlot]) =
+                        (owner._giTargets[owner._lastGiSlot], owner._giFadeSource);
                 }
             }
 
-            if (work.Rc is not { } snap) {
+            if (work.Rc is not { RunResolve: true } snap ||
+                (uint)owner._lastSceneSlot >= (uint)owner._sceneTex.Length) {
                 return;
             }
 
-            var giTarget = owner._giTargets[frame];
-            SetInput(0, owner._rcA[frame]);
-            SetInput(1, snap.WorldGrid, owner._sceneTex[frame].Sampler);
+            var giSlot = (owner._lastGiSlot + 1) % owner._giTargets.Length;
+            var giTarget = owner._giTargets[giSlot];
+            SetInput(0, owner._rcA[owner._lastRcSlot]);
+            SetInput(1, snap.WorldGrid, owner._sceneTex[owner._lastSceneSlot].Sampler);
             var push = new ResolvePush {
                 OriginX = snap.OriginX,
                 OriginZ = snap.OriginZ,
@@ -1006,7 +1212,7 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             Output = giTarget;
             base.Record(in ctx, featurePayload);
 
-            owner._lastGiFrame = frame;
+            owner._lastGiSlot = giSlot;
             if (work.FadeT >= 1f) {
                 owner._giWrapper.GpuResource = giTarget.Color;
                 owner._lastDisplayFrame = -1;
@@ -1029,20 +1235,20 @@ internal sealed class RimLightRadianceFeature : IRenderFeature, IDisposable {
             }
 
             if (work.FadeT >= 1f) {
-                if ((uint)owner._lastGiFrame < (uint)owner._giTargets.Length) {
-                    owner._giWrapper.GpuResource = owner._giTargets[owner._lastGiFrame].Color;
+                if ((uint)owner._lastGiSlot < (uint)owner._giTargets.Length) {
+                    owner._giWrapper.GpuResource = owner._giTargets[owner._lastGiSlot].Color;
                 }
 
                 owner._lastDisplayFrame = -1;
                 return;
             }
 
-            if ((uint)owner._lastGiFrame >= (uint)owner._giTargets.Length || owner._giFadeSource == null) {
+            if ((uint)owner._lastGiSlot >= (uint)owner._giTargets.Length || owner._giFadeSource == null) {
                 return;
             }
 
             var displayTarget = owner._giDisplayTargets[frame];
-            SetInput(0, owner._giTargets[owner._lastGiFrame]);
+            SetInput(0, owner._giTargets[owner._lastGiSlot]);
             SetInput(1, owner._giFadeSource);
             var push = new FadePush { FadeT = work.FadeT };
             SetPushConstants(in push);

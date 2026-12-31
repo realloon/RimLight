@@ -171,8 +171,7 @@ vec3 applySurfaceEffects(vec3 baseLin) {
     float isFloor = smoothstep(0.74, 0.96, smoothSurf.b);
     float roofEdge = smoothstep(0.30, 0.80, textureLod(_WorldGrid, worldXZ / mapSizeF, 0.0).r);
 
-    float dampVar = valueNoise2D(worldXZ * 0.26 + vec2(11.3, 4.7)) * 0.70
-                  + valueNoise2D(worldXZ * 0.65 - vec2(5.1, 19.4)) * 0.30;
+    float dampVar = valueNoise2D(worldXZ * 0.32 + vec2(11.3, 4.7));
     float dampAmount = wetness * roofEdge * wetEligible * mix(0.84, 1.0, dampVar);
 
     // Linear across wetness 0..1.5 so 50% is half-strength and 100%..150% deepens without clipping early.

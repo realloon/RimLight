@@ -174,18 +174,32 @@ vec3 sampleSkyField(
 }
 
 // 2D DDA height-field march from worldXZ towards the sun/moon along -castVec.
+// skipDist is a proven caster-free radius around worldXZ (from _RimLightDistGrid) skipped in O(1).
 // Returns 1.0 if sunlit, 0.0 if occluded by a wall/roof/building taller than the rising ray.
-float traceSunShadowRay(vec2 worldXZ, vec2 castVec, float selfHeight, ivec2 mapSize) {
+float traceSunShadowRay(vec2 worldXZ, vec2 castVec, float selfHeight, float skipDist, ivec2 mapSize) {
     if (selfHeight >= 0.99) {
         return 1.0;
     }
 
     vec2 dir = -castVec;
-    if (dot(dir, dir) < 1e-5) {
+    float dirLenSq = dot(dir, dir);
+    if (dirLenSq < 1e-5) {
         return 1.0;
     }
 
-    ivec2 cell = ivec2(floor(worldXZ));
+    float maxT = 1.0 - selfHeight;
+    float tBase = 0.0;
+    vec2 startPos = worldXZ;
+    if (skipDist > 0.01) {
+        float tSkip = skipDist * inversesqrt(dirLenSq);
+        if (tSkip >= maxT) {
+            return 1.0;
+        }
+        tBase = tSkip;
+        startPos = worldXZ + dir * tSkip;
+    }
+
+    ivec2 cell = ivec2(floor(startPos));
     ivec2 stepDir = ivec2(dir.x >= 0.0 ? 1 : -1, dir.y >= 0.0 ? 1 : -1);
 
     vec2 tDelta = vec2(
@@ -199,14 +213,14 @@ float traceSunShadowRay(vec2 worldXZ, vec2 castVec, float selfHeight, ivec2 mapS
     );
 
     vec2 tMax = vec2(
-        abs(dir.x) > 1e-5 ? (nextBoundary.x - worldXZ.x) / dir.x : 1e30,
-        abs(dir.y) > 1e-5 ? (nextBoundary.y - worldXZ.y) / dir.y : 1e30
+        abs(dir.x) > 1e-5 ? (nextBoundary.x - startPos.x) / dir.x : 1e30,
+        abs(dir.y) > 1e-5 ? (nextBoundary.y - startPos.y) / dir.y : 1e30
     );
 
-    float maxT = 1.0 - selfHeight;
+    float remMaxT = maxT - tBase;
     for (int i = 0; i < 48; i++) {
         float tEnter = min(tMax.x, tMax.y);
-        if (tEnter >= maxT) {
+        if (tEnter >= remMaxT) {
             return 1.0;
         }
 
@@ -218,7 +232,7 @@ float traceSunShadowRay(vec2 worldXZ, vec2 castVec, float selfHeight, ivec2 mapS
             cell.y += stepDir.y;
         }
 
-        float rayHeight = selfHeight + tEnter;
+        float rayHeight = selfHeight + tBase + tEnter;
         float casterHeight = fetchCell(cell, mapSize).a;
         if (casterHeight > rayHeight) {
             return 0.0;
@@ -241,26 +255,27 @@ float computeSunVisibility(vec2 worldXZ, float selfHeight, ivec2 mapSize, vec2 c
         return 1.0;
     }
 
+    float skipDist = max(targetCasterSafeDist - 0.02, 0.0);
     if (diskRadius <= 0.001) {
-        return traceSunShadowRay(worldXZ, castVec, selfHeight, mapSize);
+        return traceSunShadowRay(worldXZ, castVec, selfHeight, skipDist, mapSize);
     }
 
-    // 2D sun-disk penumbra (1D fans split 90-degree corners): 4-corner early-out, then 16-tap Vogel disk on edges.
-    float vSW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius, -diskRadius), selfHeight, mapSize);
-    float vSE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius, -diskRadius), selfHeight, mapSize);
-    float vNW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius,  diskRadius), selfHeight, mapSize);
-    float vNE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius,  diskRadius), selfHeight, mapSize);
+    // 2D sun-disk penumbra: exact 4-corner bounding-box early-out, then pure 10-tap circular Vogel disk on edges.
+    float vSW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius, -diskRadius), selfHeight, skipDist, mapSize);
+    float vSE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius, -diskRadius), selfHeight, skipDist, mapSize);
+    float vNW = traceSunShadowRay(worldXZ, castVec + vec2(-diskRadius,  diskRadius), selfHeight, skipDist, mapSize);
+    float vNE = traceSunShadowRay(worldXZ, castVec + vec2( diskRadius,  diskRadius), selfHeight, skipDist, mapSize);
     if (vSW == vSE && vSW == vNW && vSW == vNE) {
         return vSW;
     }
 
-    const int sampleCount = 16;
+    const int sampleCount = 10;
     const float goldenAngle = 2.39996323;
     float sum = 0.0;
     for (int i = 0; i < sampleCount; i++) {
         float r = diskRadius * sqrt((float(i) + 0.5) / float(sampleCount));
         float a = float(i) * goldenAngle;
-        sum += traceSunShadowRay(worldXZ, castVec + vec2(cos(a), sin(a)) * r, selfHeight, mapSize);
+        sum += traceSunShadowRay(worldXZ, castVec + vec2(cos(a), sin(a)) * r, selfHeight, skipDist, mapSize);
     }
     return sum / float(sampleCount);
 }

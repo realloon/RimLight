@@ -10,7 +10,7 @@ using Waylith.Rendering.PostFx;
 namespace RimLight.Rendering;
 
 internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
-    private const int MipCount = 7;
+    private const int MipCount = 6; // quarter-res base (1/4..1/128) keeps broad optical glare at 1/4 the pixels
     private static readonly int WaterOutputTexPropId = ShaderPropertyId.GetOrCreate("_WaterOutputTex");
     private static readonly int GiTexPropId = ShaderPropertyId.GetOrCreate("_RimLightGI");
 
@@ -352,8 +352,8 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
     private void EnsureBloomTargets(in FrameContext ctx) {
         var framesInFlight = Math.Max(1, ctx.RenderContext.FramesInFlight);
-        var baseW = Math.Max(1, ctx.Extent.Width / 2);
-        var baseH = Math.Max(1, ctx.Extent.Height / 2);
+        var baseW = Math.Max(1, ctx.Extent.Width / 4);
+        var baseH = Math.Max(1, ctx.Extent.Height / 4);
 
         if (_downMips.GetLength(0) == framesInFlight && _bloomBaseWidth == baseW && _bloomBaseHeight == baseH) {
             return;
@@ -537,10 +537,10 @@ internal sealed class RimLightRenderFeature : IRenderFeature, IDisposable {
 
             for (var m = MipCount - 2; m >= 0; m--) {
                 var lowSrc = m == MipCount - 2 ? owner._downMips[frame, MipCount - 1] : owner._upMips[frame, m + 1];
-                // Keep m = 0, 1 as pure tent upsamples so bloom stays broad optical glare (mips 2..6).
+                // Keep m = 0 (quarter-res) as pure tent upsample so bloom stays broad optical glare (1/8..1/128).
                 var push = new UpsamplePush {
                     TentRadius = tentRadius,
-                    Scatter = m <= 1 ? 1.0f : broadScatter
+                    Scatter = m == 0 ? 1.0f : broadScatter
                 };
                 SetPushConstants(in push);
                 SetInput(0, lowSrc);

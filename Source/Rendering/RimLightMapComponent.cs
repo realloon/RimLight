@@ -29,6 +29,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         Unbounded
     }
 
+    private readonly record struct LightReach(int X, int Z, float ReachSq);
+
     private const float MaxSafeDist = 63.75f;
     private const float DistQuantScale = 4f;
     private const float CellMargin = 1.42f;
@@ -93,6 +95,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
     private int _emissiveFrameStamp;
     private List<int> _prevLitCells = [];
     private List<int> _curLitCells = [];
+    private readonly List<LightReach> _activeLightBounds = [];
     private byte[] _waterDepthRaw = [];
     private Color32[] _waterPixels = [];
     private readonly ProjectileLightGpu[] _dynamicLights = new ProjectileLightGpu[MaxDynamicLights];
@@ -333,7 +336,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 anyDoorClosed = true;
             }
 
-            if (IntersectsGiWindow(x, z, x, z)) {
+            if (IntersectsGiWindow(x, z, x, z) && DoorAffectsPointLights(x, z)) {
                 anyInGiWindow = true;
                 if (closedNow) {
                     anyDoorClosedInGiWindow = true;
@@ -661,7 +664,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
 
         if (useRc && _gridTexture != null) {
-            UpdateEmissiveGrid(s.PointLightRadiusScale);
+            UpdateEmissiveGrid(s.PointLightRadiusScale, s.PointLightIntensity);
             if (s.ProjectileLightsEnabled) {
                 CollectDynamicLights(s.PointLightRadiusScale);
             } else {
@@ -884,6 +887,23 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         }
     }
 
+    private bool DoorAffectsPointLights(int x, int z) {
+        if (!_emissiveUploaded || DynamicLightCount > 0) {
+            return true;
+        }
+
+        for (var i = 0; i < _activeLightBounds.Count; i++) {
+            var light = _activeLightBounds[i];
+            var dx = x - light.X;
+            var dz = z - light.Z;
+            if (dx * dx + dz * dz <= light.ReachSq) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private bool IntersectsGiWindow(int minX, int minZ, int maxX, int maxZ) =>
         !_giWindowInit
         || (maxX + 1 >= GiOriginX - 1f
@@ -959,8 +979,8 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             var centerZ = (view.minZ + view.maxZ + 1) * 0.5f;
             // Top cascade probe spacing is nextMajorSpan / 16 on BOTH axes across all quality tiers (256/4, 512/5, 1024/6).
             var snap = nextMajorSpan / 16f;
-            GiOriginX = MathF.Floor((centerX - nextSpanX * 0.5f) / snap) * snap;
-            GiOriginZ = MathF.Floor((centerZ - nextSpanZ * 0.5f) / snap) * snap;
+            GiOriginX = MathF.Round((centerX - nextSpanX * 0.5f) / snap) * snap;
+            GiOriginZ = MathF.Round((centerZ - nextSpanZ * 0.5f) / snap) * snap;
             GiSpanX = nextSpanX;
             GiSpanZ = nextSpanZ;
             GiCascadeW = nextCascadeW;
@@ -996,7 +1016,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
             : (baseSize, baseSize);
     }
 
-    private void UpdateEmissiveGrid(float radiusScale) {
+    private void UpdateEmissiveGrid(float radiusScale, float pointIntensity) {
         var width = map.Size.x;
         var height = map.Size.z;
         var cellCount = width * height;
@@ -1017,6 +1037,13 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
 
         var stamp = _emissiveFrameStamp;
         _curLitCells.Clear();
+        _activeLightBounds.Clear();
+
+        var effectiveScale = MathF.Max(radiusScale, 0.35f);
+        var sigmaDecay = 0.065f / effectiveScale;
+        var opticalReach = 5.2f / sigmaDecay; // matches MaxOpticalDepth in RimLightRadianceFeature
+        var minReach = 20f * effectiveScale;
+        var intensityScale = MathF.Max(pointIntensity, 0.5f);
 
         var cellIndices = map.cellIndices;
         var fogGrid = map.fogGrid;
@@ -1042,6 +1069,16 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
                 _emissiveAccum[o] += light.glowColor.r / 255f * radiusPower;
                 _emissiveAccum[o + 1] += light.glowColor.g / 255f * radiusPower;
                 _emissiveAccum[o + 2] += light.glowColor.b / 255f * radiusPower;
+
+                // Conservative reach derived from RC's global sigmaDecay (not glowRadius cutoff),
+                // scaling with radiusScale and pointIntensity so doors affecting direct or bounce light always wake RC.
+                var peakColor = Math.Max(light.glowColor.r, Math.Max(light.glowColor.g, light.glowColor.b)) / 255f;
+                var effectivePower = MathF.Min(peakColor * radiusPower, MaxEmissiveHdr) * intensityScale;
+                var reach = Math.Clamp(
+                    (3.7f + MathF.Log(MathF.Max(effectivePower, 0.05f))) / sigmaDecay,
+                    minReach,
+                    opticalReach);
+                _activeLightBounds.Add(new LightReach(light.position.x, light.position.z, reach * reach));
             }
         }
 
@@ -1366,6 +1403,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         _emissiveFrameStamp = 0;
         _prevLitCells.Clear();
         _curLitCells.Clear();
+        _activeLightBounds.Clear();
         _waterDepthRaw = new byte[cellCount];
         _waterPixels = new Color32[cellCount];
         _waterGridDirty = true;
@@ -1434,6 +1472,7 @@ public sealed class RimLightMapComponent(Map map) : MapComponent(map), IDisposab
         DynamicLightCount = 0;
         _prevLitCells.Clear();
         _curLitCells.Clear();
+        _activeLightBounds.Clear();
         _emissiveUploaded = false;
     }
 }
