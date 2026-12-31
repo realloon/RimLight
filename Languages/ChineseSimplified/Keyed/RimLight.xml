@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LanguageData>
-
   <RimLight_Enable>启用 RimLight</RimLight_Enable>
   <RimLight_AdvancedMode>进阶设置</RimLight_AdvancedMode>
   <RimLight_ShowMainButton>快捷调整</RimLight_ShowMainButton>
@@ -42,5 +41,4 @@
 
   <RimLight_ReloadShaders>重载着色器</RimLight_ReloadShaders>
   <RimLight_ResetDefaults>恢复默认</RimLight_ResetDefaults>
-
 </LanguageData>

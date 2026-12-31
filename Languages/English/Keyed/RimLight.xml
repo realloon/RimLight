@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LanguageData>
-
   <RimLight_Enable>Enable RimLight</RimLight_Enable>
   <RimLight_AdvancedMode>Advanced settings</RimLight_AdvancedMode>
   <RimLight_ShowMainButton>Quick-adjust button</RimLight_ShowMainButton>
@@ -42,5 +41,4 @@
 
   <RimLight_ReloadShaders>Reload shaders</RimLight_ReloadShaders>
   <RimLight_ResetDefaults>Reset defaults</RimLight_ResetDefaults>
-
 </LanguageData>
