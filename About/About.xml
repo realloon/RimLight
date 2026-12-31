@@ -2,9 +2,9 @@
 <ModMetaData>
   <packageId>Vortex.RimLight</packageId>
   <name>RimLight</name>
-  <description>Tracing the ebb and flow of light and shadow across the Rim with dynamic global illumination.</description>
+  <description>Tracing the ebb and flow of light and shadow across the Rim with dynamic global illumination.\n\n&amp;lt;b&amp;gt;True Light &amp; Shadow&amp;lt;/b&amp;gt;\nLamplight bounces naturally within rooms, softening into delicate penumbras wherever walls intervene, while distinct hues mingle in the space between. Open doorways draw daylight across the threshold, and shoreline lanterns shimmer in luminous ripples across the water.\n\n&amp;lt;b&amp;gt;Dynamic Lighting&amp;lt;/b&amp;gt;\nAs the sun rises and sets, it washes the colony in gilded dawn and the deepening haze of dusk; as doors swing open and shut, light spills forth and quietly recedes. Even incendiary shells streaking through the night illuminate the terrain in their wake.\n\n&amp;lt;b&amp;gt;Tonemapping&amp;lt;/b&amp;gt;&amp;lt;/b&amp;gt;\nBeyond light and shadow, restrained tonemapping shifts in concert with the turn of day and night, clear skies and rain, lending every scene quiet vibrancy and tactile depth.</description>
   <author>Vortex</author>
-  <modVersion>0.1.0</modVersion>
+  <modVersion>0.1.1</modVersion>
   <supportedVersions>
     <li>1.7</li>
   </supportedVersions>
